@@ -5,7 +5,12 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Every field carries its own default, so a settings file written by an older or newer
+/// build — or edited by hand and left one key short — loses only the key it is missing.
+/// Without this, serde rejects the whole file, `load` falls back to the defaults and the
+/// `save` that follows overwrites all five choices with them.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     /// Wheel zooms (true) or walks the folder (false). Ctrl always means the other one.
     pub mouse_wheel_zoom: bool,

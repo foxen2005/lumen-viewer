@@ -135,10 +135,16 @@ unsafe fn dib_to_image(handle: windows::Win32::Foundation::HANDLE) -> Result<Dyn
             return Err("El portapapeles trae una imagen comprimida que este visor no abre.".to_string());
         }
 
-        // The pixels start after the header and after any colour masks or palette.
-        let mut offset = header.biSize as usize;
-        if compression == BI_BITFIELDS.0 {
-            offset += 12; // three DWORD channel masks
+        // The pixels start after the header, after any colour masks, then after the
+        // palette. The three channel masks only sit *outside* the header in the original
+        // 40-byte form: a BITMAPV4HEADER (108) or BITMAPV5HEADER (124) — what browsers
+        // and screenshot tools commonly put on the clipboard — already counts them in
+        // `biSize`. Adding 12 unconditionally pushed the first row three pixels along
+        // and skewed the whole picture.
+        let declared = header.biSize as usize;
+        let mut offset = declared;
+        if compression == BI_BITFIELDS.0 && declared <= header_size {
+            offset += 12;
         }
         offset += header.biClrUsed as usize * 4;
 

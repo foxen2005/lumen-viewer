@@ -77,7 +77,21 @@ pub fn load(path: &Path, family: Family) -> Result<Photo, String> {
 // Photoshop
 // ---------------------------------------------------------------------------
 
+/// Refuse a Photoshop file this big rather than try. `read_psd` works on a slice, so the
+/// whole document has to be in memory before anything can be skipped; a 6 GB PSB would
+/// otherwise take the machine down instead of saying no.
+const PSD_SIZE_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+
 fn psd_composite(path: &Path) -> Result<DynamicImage, String> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > PSD_SIZE_LIMIT {
+            return Err(format!(
+                "Este documento de Photoshop pesa {:.1} GB. Para mostrarlo habría que \
+                 cargarlo entero en memoria, así que este visor no lo intenta.",
+                meta.len() as f64 / 1_073_741_824.0
+            ));
+        }
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("No se pudo leer el archivo: {e}"))?;
 
     // Only the composite is wanted, so the layers are skipped: a 2 GB layered file
@@ -167,14 +181,17 @@ fn raw_embedded_preview(path: &Path) -> Result<DynamicImage, String> {
     let params = RawDecodeParams::default();
 
     // The camera writes more than one picture into a raw file: a full-size JPEG, a
-    // smaller preview and a thumbnail. Take the largest that is actually there.
-    let candidates = [
-        decoder.full_image(&source, &params),
-        decoder.preview_image(&source, &params),
-        decoder.thumbnail_image(&source, &params),
+    // smaller preview and a thumbnail. Take the largest that is actually there — and
+    // stop at the first one that works, or the point of using the embedded picture is
+    // lost to decoding the other two as well.
+    type Attempt<'a> = &'a dyn Fn() -> rawler::Result<Option<DynamicImage>>;
+    let attempts: [Attempt; 3] = [
+        &|| decoder.full_image(&source, &params),
+        &|| decoder.preview_image(&source, &params),
+        &|| decoder.thumbnail_image(&source, &params),
     ];
-    for candidate in candidates {
-        if let Ok(Some(img)) = candidate {
+    for attempt in attempts {
+        if let Ok(Some(img)) = attempt() {
             return Ok(img);
         }
     }

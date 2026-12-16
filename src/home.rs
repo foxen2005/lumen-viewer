@@ -102,6 +102,11 @@ impl Home {
         self.notice = None;
     }
 
+    /// Leave a line for the person under the title.
+    pub fn report(&mut self, message: String) {
+        self.notice = Some(message);
+    }
+
     fn pump(&mut self, ctx: &egui::Context) {
         while let Ok((path, thumb)) = self.results.try_recv() {
             match thumb {
@@ -136,6 +141,11 @@ impl Home {
 
     pub fn draw(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> Option<HomeAction> {
         self.pump(ctx);
+        // Only keep the frames coming while thumbnails are still arriving; once the
+        // folder is drawn the window can sit still like any other application.
+        if self.asked.len() > self.thumbs.len() + self.failed.len() {
+            ctx.request_repaint();
+        }
         let mut action = None;
 
         // Anything dropped on the window: a folder opens, a photo opens straight away.
@@ -382,7 +392,9 @@ impl Home {
         }
 
         let mut chosen = None;
-        let entries = self.entries.clone();
+        // The list is only read here, so it is moved out and put back rather than copied
+        // every frame: a folder of 5,000 photos was allocating 5,000 paths per frame.
+        let entries = std::mem::take(&mut self.entries);
         let columns = ((ui.available_width() + CELL_GAP) / (CELL + CELL_GAP))
             .floor()
             .max(1.0) as usize;
@@ -407,6 +419,7 @@ impl Home {
                     });
             });
 
+        self.entries = entries;
         chosen
     }
 

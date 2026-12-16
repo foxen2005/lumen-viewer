@@ -275,10 +275,21 @@ impl Viewer {
                 let canonical = folder.canonicalize().unwrap_or_else(|_| folder.clone());
                 home.open_folder(&canonical);
             }
-            Some(photo) => {
+            Some(photo) if loader::is_supported(photo) => {
                 let canonical = photo.canonicalize().unwrap_or_else(|_| photo.clone());
                 files = loader::folder_list(&canonical);
                 index = files.iter().position(|p| p == &canonical).unwrap_or(0);
+            }
+            // A file this viewer cannot read: land on the launcher, in its folder, and
+            // say so, rather than opening an empty launcher with no explanation.
+            Some(other) => {
+                if let Some(folder) = other.parent() {
+                    home.open_folder(folder);
+                }
+                home.report(format!(
+                    "{} no es un formato que este visor abra.",
+                    places::label_for(other)
+                ));
             }
             None if args.screenshot.is_some() => {
                 // Nothing to open: draw a stand-in so the picture is never blank.
@@ -468,7 +479,9 @@ impl Viewer {
             orig
         } else {
             // Quantise so small zoom changes do not rebuild the texture every frame.
-            (needed.div_ceil(256) * 256).clamp(64, orig)
+            // The floor is capped by the photo's own width: a 32 px icon has no 64 px
+            // version to ask for, and `clamp` panics when its floor exceeds its ceiling.
+            (needed.div_ceil(256) * 256).clamp(64.min(orig), orig)
         };
         let same_photo = self.prepared_for == self.current_path();
         if let Some(prepared) = &self.prepared {
@@ -736,9 +749,6 @@ impl eframe::App for Viewer {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // Keep painting even when another window has the focus, or a check never gets
-        // its picture and the bar's fade would freeze.
-        ctx.request_repaint();
         self.frames += 1;
         self.pump_loader();
 
@@ -746,6 +756,16 @@ impl eframe::App for Viewer {
         let screen = ui.max_rect();
         let view = screen.size();
         let shooting = self.screenshot.is_some();
+
+        // Paint again next frame only while something is actually moving: a zoom
+        // animation, the bar fading, a photo still decoding, or a check waiting for its
+        // picture. Asking unconditionally pinned a core and the graphics card for as
+        // long as the window stayed open, even sitting idle on one photo.
+        let bar_settling = self.settings.auto_hide_actionbar
+            && now - self.last_move_time < BAR_HIDE_DELAY + BAR_FADE;
+        if shooting || self.anim.is_some() || !self.pending.is_empty() || bar_settling {
+            ctx.request_repaint();
+        }
 
         // The launcher is a different screen with its own input; nothing below applies
         // to it, so it is drawn and the frame ends here.
@@ -772,14 +792,20 @@ impl eframe::App for Viewer {
         let photo = self.current_photo();
 
         // ---- keys and wheel ----------------------------------------------
+        //
+        // Input is read whether or not a photo is on screen. A file that is still
+        // decoding, or one that cannot be decoded at all, must not take the arrow keys
+        // away: being stuck on a corrupt JPEG with no way to step past it is worse than
+        // the error itself. Only zooming needs a photo, because it needs its size.
         if !shooting {
-            if let Some(photo) = photo.clone() {
-                let (left, right, escape, full, plus, minus, del, notches, ctrl) = ctx.input(|i| {
+            let (left, right, escape, enter, f11, plus, minus, del, notches, ctrl) = ctx
+                .input(|i| {
                     (
                         i.key_pressed(egui::Key::ArrowLeft),
                         i.key_pressed(egui::Key::ArrowRight),
                         i.key_pressed(egui::Key::Escape),
-                        i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::F11),
+                        i.key_pressed(egui::Key::Enter),
+                        i.key_pressed(egui::Key::F11),
                         i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
                         i.key_pressed(egui::Key::Minus),
                         i.key_pressed(egui::Key::Delete),
@@ -788,50 +814,49 @@ impl eframe::App for Viewer {
                     )
                 });
 
-                if self.confirm_delete {
-                    if full {
-                        self.delete_current(now);
-                    } else if escape {
-                        self.confirm_delete = false;
-                    }
-                } else {
-                    if left {
-                        self.go(-1);
-                    }
-                    if right {
-                        self.go(1);
-                    }
-                    if escape {
-                        if self.show_settings {
-                            self.show_settings = false;
-                        } else if self.home_is_base {
-                            // Opened from the launcher, so Esc goes back to it rather
-                            // than throwing away the window the person came from.
-                            self.back_to_home(&ctx);
-                        } else {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    }
-                    if full {
-                        self.toggle_fullscreen(&ctx);
-                    }
+            if self.confirm_delete {
+                // Only Enter agrees. F11 is the fullscreen key everywhere else in the
+                // program, and must not double as "yes, throw the photo away".
+                if enter {
+                    self.delete_current(now);
+                } else if escape {
+                    self.confirm_delete = false;
+                }
+            } else {
+                if left {
+                    self.go(-1);
+                }
+                if right {
+                    self.go(1);
+                }
+                if escape {
+                    self.close_or_go_back(&ctx);
+                }
+                if enter || f11 {
+                    self.toggle_fullscreen(&ctx);
+                }
+                if del && !self.files.is_empty() {
+                    self.confirm_delete = true;
+                }
+
+                if let Some(photo) = photo.clone() {
                     if plus {
                         self.zoom_by(1.0, &photo, view, None, now);
                     }
                     if minus {
                         self.zoom_by(-1.0, &photo, view, None, now);
                     }
-                    if del && !self.files.is_empty() {
-                        self.confirm_delete = true;
-                    }
+                }
 
-                    // One setting, two meanings, and Ctrl always means the other one
-                    // ("Zoom with mousewheel (hold Ctrl to navigate)").
-                    if notches.abs() > 0.0 {
-                        let zooming = self.settings.mouse_wheel_zoom != ctrl;
-                        if zooming {
-                            self.zoom_by(notches, &photo, view, pointer, now);
-                        } else {
+                // One setting, two meanings, and Ctrl always means the other one
+                // ("Zoom with mousewheel (hold Ctrl to navigate)").
+                if notches.abs() > 0.0 {
+                    let zooming = self.settings.mouse_wheel_zoom != ctrl;
+                    match (zooming, photo.clone()) {
+                        (true, Some(photo)) => self.zoom_by(notches, &photo, view, pointer, now),
+                        // Nothing to zoom yet: the wheel still walks the folder, which is
+                        // the only thing that can get the person off an unreadable file.
+                        _ => {
                             self.wheel_accum += notches;
                             while self.wheel_accum >= 1.0 {
                                 self.wheel_accum -= 1.0;
@@ -842,11 +867,9 @@ impl eframe::App for Viewer {
                                 self.go(1);
                             }
                         }
-                        self.last_move_time = now;
                     }
+                    self.last_move_time = now;
                 }
-            } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
 
@@ -889,11 +912,14 @@ impl eframe::App for Viewer {
                         egui::Id::unique("lumen-canvas"),
                         Sense::click_and_drag(),
                     );
-                    if drag.dragged() && !self.confirm_delete {
+                    // A panel over the photo takes the canvas with it: dragging behind
+                    // the settings panel used to pan the photo nobody could see.
+                    let modal_open = self.confirm_delete || self.show_settings;
+                    if drag.dragged() && !modal_open {
                         self.pan += drag.drag_delta();
                         self.last_move_time = now;
                     }
-                    if drag.double_clicked() && !self.confirm_delete {
+                    if drag.double_clicked() && !modal_open {
                         self.toggle_actual_size(now);
                     }
                     let slack = Vec2::new(
@@ -1109,6 +1135,18 @@ impl Viewer {
         }
     }
 
+    /// What Esc does: shut the settings panel, else go back to the launcher this window
+    /// started at, else close. One place, so every caller agrees.
+    fn close_or_go_back(&mut self, ctx: &egui::Context) {
+        if self.show_settings {
+            self.show_settings = false;
+        } else if self.home_is_base {
+            self.back_to_home(ctx);
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     /// Show pixels that have no file behind them, as a pasted screenshot does.
     /// There is no folder to walk and nothing to send to the bin.
     fn show_loose(&mut self, photo: Photo, ctx: &egui::Context) {
@@ -1220,7 +1258,10 @@ impl Viewer {
                     Color32::from_white_alpha(205),
                 );
             }
-            if response.clicked() {
+            // While the delete confirmation is up, the bar is dimmed but its buttons
+            // stayed clickable underneath: one click on Next moved the photo and the
+            // pending confirmation then pointed at a different file.
+            if response.clicked() && !self.confirm_delete {
                 self.last_move_time = now;
                 match action {
                     Action::Prev => self.go(-1),
