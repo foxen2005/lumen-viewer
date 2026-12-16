@@ -1,0 +1,46 @@
+[
+ {
+  "slot": "prev",
+  "name": "arrows-left"
+ },
+ {
+  "slot": "next",
+  "name": "arrows-right"
+ },
+ {
+  "slot": "zoom_out",
+  "name": "minus-circle"
+ },
+ {
+  "slot": "zoom_in",
+  "name": "plus-circle"
+ },
+ {
+  "slot": "actual",
+  "name": "arrow-horizontal-outward"
+ },
+ {
+  "slot": "rot_ccw",
+  "name": "arrow-u-turn-left-down"
+ },
+ {
+  "slot": "rot_cw",
+  "name": "arrow-u-turn-right-down"
+ },
+ {
+  "slot": "delete",
+  "name": "trash-bin"
+ },
+ {
+  "slot": "open_with",
+  "name": "share-square-arrow"
+ },
+ {
+  "slot": "settings",
+  "name": "wrench"
+ },
+ {
+  "slot": "fullscreen",
+  "name": "arrow-out-square"
+ }
+]

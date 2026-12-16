@@ -9,6 +9,7 @@
 mod clipboard;
 mod formats;
 mod home;
+mod icons;
 mod loader;
 mod openwith;
 mod places;
@@ -172,6 +173,7 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_app_id("lumen_viewer")
+        .with_icon(icons::window_icon())
         .with_decorations(starts_at_home)
         .with_transparent(settings.transparent_background && !starts_at_home);
 
@@ -308,6 +310,8 @@ struct Viewer {
     /// places and nothing for a new one to forget.
     named: Option<PathBuf>,
     name_at: f64,
+    /// The bar's pictures, decoded the first time each is drawn.
+    icons: icons::Icons,
     /// The area painted last frame. The viewer only asks for frames when something is
     /// moving, so a window that changes size — restored from minimised, maximised,
     /// snapped to an edge — would otherwise keep showing what was painted at the old
@@ -404,6 +408,7 @@ impl Viewer {
             fullscreen,
             maximised,
             decorated: starts_at_home,
+            icons: icons::Icons::default(),
             named: None,
             name_at: 0.0,
             painted: Rect::ZERO,
@@ -713,7 +718,7 @@ impl Viewer {
 // The floating bar
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Action {
     Prev,
     Next,
@@ -1387,42 +1392,40 @@ impl eframe::App for Viewer {
                 // It sits above the strip when there is one, so it never lands on the
                 // thumbnails, and it comes up whether or not the bar is awake: the point
                 // is to say what you are looking at the instant it changes.
-                if naming {
-                    if let Some(path) = self.named.clone() {
-                        let settle =
-                            ((NAME_SHOW + NAME_FADE - name_age) / NAME_FADE).clamp(0.0, 1.0) as f32;
-                        let mut baseline = screen.bottom() - BAR_BOTTOM_GAP - BAR_HEIGHT - 14.0;
-                        if self.show_strip && self.files.len() > 1 {
-                            baseline -= strip::STRIP_HEIGHT;
-                        }
-                        let label = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let at = Pos2::new(screen.center().x, baseline);
-                        let font = FontId::proportional(16.0);
-                        // The photo fills the stage, so this always lands on it. A dark
-                        // pill behind the text keeps it readable over a pale picture and
-                        // makes it read as a deliberate label rather than an accident.
-                        let galley =
-                            painter.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE);
-                        let pill = Rect::from_center_size(
-                            Pos2::new(at.x, at.y - galley.size().y * 0.5),
-                            galley.size() + Vec2::new(22.0, 10.0),
-                        );
-                        painter.rect_filled(
-                            pill,
-                            pill.height() * 0.5,
-                            Color32::from_black_alpha((165.0 * settle) as u8),
-                        );
-                        painter.text(
-                            at,
-                            Align2::CENTER_BOTTOM,
-                            &label,
-                            font,
-                            Color32::from_white_alpha((240.0 * settle) as u8),
-                        );
+                if naming && let Some(path) = self.named.clone() {
+                    let settle =
+                        ((NAME_SHOW + NAME_FADE - name_age) / NAME_FADE).clamp(0.0, 1.0) as f32;
+                    let mut baseline = screen.bottom() - BAR_BOTTOM_GAP - BAR_HEIGHT - 14.0;
+                    if self.show_strip && self.files.len() > 1 {
+                        baseline -= strip::STRIP_HEIGHT;
                     }
+                    let label = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let at = Pos2::new(screen.center().x, baseline);
+                    let font = FontId::proportional(16.0);
+                    // The photo fills the stage, so this always lands on it. A dark
+                    // pill behind the text keeps it readable over a pale picture and
+                    // makes it read as a deliberate label rather than an accident.
+                    let galley =
+                        painter.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE);
+                    let pill = Rect::from_center_size(
+                        Pos2::new(at.x, at.y - galley.size().y * 0.5),
+                        galley.size() + Vec2::new(22.0, 10.0),
+                    );
+                    painter.rect_filled(
+                        pill,
+                        pill.height() * 0.5,
+                        Color32::from_black_alpha((165.0 * settle) as u8),
+                    );
+                    painter.text(
+                        at,
+                        Align2::CENTER_BOTTOM,
+                        &label,
+                        font,
+                        Color32::from_white_alpha((240.0 * settle) as u8),
+                    );
                 }
 
                 if self.show_settings {
@@ -1635,7 +1638,18 @@ impl Viewer {
                 painter.rect_filled(key, 4.0, Color32::from_white_alpha((34.0 * fade) as u8));
             }
             painter.rect_stroke(key, 4.0, outline, StrokeKind::Inside);
-            draw_icon(&painter, action, slot, ink);
+            match self.icons.get(ui.ctx(), action) {
+                Some(texture) => {
+                    painter.image(
+                        texture.id(),
+                        Rect::from_center_size(slot.center(), Vec2::splat(21.0)),
+                        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                        Color32::from_white_alpha((255.0 * fade) as u8),
+                    );
+                }
+                // No picture for this one — the cross, and the separators above.
+                None => draw_icon(&painter, action, slot, ink),
+            }
             if response.as_ref().is_some_and(|r| r.hovered()) && fade > 0.9 {
                 painter.text(
                     Pos2::new(slot.center().x, bar.top() - 10.0),
@@ -1841,7 +1855,7 @@ impl Viewer {
 
     fn draw_settings(&mut self, ui: &mut egui::Ui, screen: Rect) {
         let painter = ui.painter().clone();
-        let panel = Rect::from_center_size(screen.center(), Vec2::new(500.0, 250.0));
+        let panel = Rect::from_center_size(screen.center(), Vec2::new(500.0, 274.0));
         painter.rect_filled(panel, 10.0, Color32::from_rgb(26, 26, 28));
         painter.rect_stroke(
             panel,
@@ -1930,8 +1944,18 @@ impl Viewer {
             y += 38.0;
         }
 
+        // Credit for the bar's pictures. The free plan they come under asks for it in
+        // the application itself, so it lives here rather than in a file nobody opens.
+        painter.text(
+            panel.center_bottom() + Vec2::new(0.0, -14.0),
+            Align2::CENTER_BOTTOM,
+            icons::ATTRIBUTION,
+            FontId::proportional(11.0),
+            Color32::from_white_alpha(105),
+        );
+
         let close = Rect::from_center_size(
-            panel.center_bottom() + Vec2::new(0.0, -26.0),
+            panel.center_bottom() + Vec2::new(0.0, -44.0),
             Vec2::new(130.0, 30.0),
         );
         let response = ui.interact(close, egui::Id::unique("lumen-set-close"), Sense::click());

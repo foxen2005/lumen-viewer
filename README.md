@@ -152,6 +152,28 @@ En **Windows 11** son entradas clásicas, así que salen dentro de *Mostrar más
 (o con Shift+F10), no en el menú corto nuevo. Entrar al menú corto exige empaquetar la
 aplicación con un *sparse package* y un manejador COM `IExplorerCommand`; no está hecho.
 
+## Iconos
+
+Los de la barra son de [Lordicon](https://lordicon.com), familia `wired`, estilo `flat`,
+de la parte gratuita del catálogo. Están rasterizados a 72 px (el triple del tamaño al
+que se dibujan) y empotrados en el ejecutable: los enlaces que entrega su API caducan en
+minutos y sus propias normas piden alojarlos uno mismo. Qué icono es cada cual está en
+`assets/icons/ORIGEN.json`.
+
+Dos cosas que su catálogo no tiene y que conviene saber si alguien los cambia: **no hay
+una X de cerrar** ni nada para **pantalla completa** (ese es una flecha saliendo de un
+cuadro, lo más cercano que existe). La X se sigue dibujando a mano en `draw_icon`, que es
+también el recurso cuando falta cualquier otro.
+
+Su plan gratuito exige **atribución dentro de la aplicación**: está en el panel de
+ajustes. Si se añaden o cambian iconos hay que reportarlos a `POST /v1/download/track`.
+**El token de la API no está en el repositorio y no debe estarlo** — es de quien compila,
+no de la compilación.
+
+El icono de la aplicación va en dos sitios distintos: dentro del ejecutable, puesto por
+`build.rs` al compilar (lo que ve el Explorador), y en la ventana en marcha, puesto por
+`main` (la barra de tareas y Alt+Tab).
+
 ## Compilar
 
 Hace falta Rust estable (probado con 1.100) en Windows:
