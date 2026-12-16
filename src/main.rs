@@ -298,6 +298,11 @@ struct Viewer {
     maximised: bool,
     /// What the window's frame was last set to, so it is only changed when it differs.
     decorated: bool,
+    /// The area painted last frame. The viewer only asks for frames when something is
+    /// moving, so a window that changes size — restored from minimised, maximised,
+    /// snapped to an edge — would otherwise keep showing what was painted at the old
+    /// size, with the rest of a see-through window left as whatever was behind it.
+    painted: Rect,
     notice: Option<(String, f64)>,
     wheel_accum: f32,
     screenshot: Option<PathBuf>,
@@ -389,6 +394,7 @@ impl Viewer {
             fullscreen,
             maximised,
             decorated: starts_at_home,
+            painted: Rect::ZERO,
             notice: None,
             wheel_accum: 0.0,
             screenshot: args.screenshot,
@@ -623,20 +629,39 @@ impl Viewer {
         corner.contains(at)
     }
 
-    /// One rule for the window's frame, checked every frame instead of being set by
-    /// hand at each transition: **a photo covering the screen has no title bar; an
-    /// ordinary window has one.**
+    /// One rule for the window's frame: **a photo covering the screen has no title bar;
+    /// an ordinary window has one.**
     ///
-    /// It used to be sent from each place that changed the window, and
-    /// `toggle_fullscreen` was the one that forgot: after clicking the grey to get a
-    /// window back and then going full screen again, the title bar stayed on. Deciding
-    /// it from the state means no path can disagree.
+    /// The state it reads is the window's own, asked of the system every frame, not what
+    /// this program last asked for. Those two drift apart the moment the person uses
+    /// Windows instead of the viewer — the maximise button, minimise and restore, a
+    /// double click on the title bar, Win+Up, snapping to an edge. None of that goes
+    /// through any code here, so a flag set when *we* changed the window is simply wrong
+    /// afterwards, and the title bar stayed on a maximised photo.
+    ///
+    /// Observing instead of remembering also means the two fields below stay true, which
+    /// is what `restore_window` and `toggle_fullscreen` work from.
     fn apply_window_frame(&mut self, ctx: &egui::Context) {
+        let (minimized, maximized, fullscreen) = ctx.input(|i| {
+            let v = i.viewport();
+            (
+                v.minimized.unwrap_or(false),
+                v.maximized.unwrap_or(self.maximised),
+                v.fullscreen.unwrap_or(self.fullscreen),
+            )
+        });
+        // Out of sight: whatever it looks like now will be settled on the way back.
+        if minimized {
+            return;
+        }
+        self.maximised = maximized;
+        self.fullscreen = fullscreen;
+
         let wanted = match self.screen {
             Screen::Home => true,
             // A check wants a picture of the viewer, not of a title bar.
             Screen::Photo if self.screenshot.is_some() => false,
-            Screen::Photo => !(self.fullscreen || self.maximised),
+            Screen::Photo => !(fullscreen || maximized),
         };
         if self.decorated != wanted {
             self.decorated = wanted;
@@ -925,6 +950,11 @@ impl eframe::App for Viewer {
         // long as the window stayed open, even sitting idle on one photo.
         let bar_settling = self.settings.auto_hide_actionbar
             && now - self.last_move_time < BAR_HIDE_DELAY + BAR_FADE;
+        if screen != self.painted {
+            self.painted = screen;
+            ctx.request_repaint();
+        }
+
         if shooting
             || self.anim.is_some()
             || !self.pending.is_empty()
