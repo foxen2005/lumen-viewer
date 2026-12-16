@@ -13,6 +13,7 @@ mod loader;
 mod places;
 mod settings;
 mod shell;
+mod strip;
 mod wic;
 
 use eframe::egui;
@@ -41,14 +42,29 @@ const ZOOM_ANIM_STEP: f64 = 0.12;
 const BAR_HIDE_DELAY: f64 = 2.0;
 /// How long the bar takes to fade in or out (data 0x735c38).
 const BAR_FADE: f64 = 0.5;
+/// Breathing room around the photo, so it never touches the edge of the window.
+const PHOTO_MARGIN: f32 = 14.0;
 /// Pointer this close to the bottom edge wakes the bar up (estimated).
 const BAR_WAKE_ZONE: f32 = 160.0;
-/// Geometry and opacity of the bar itself (estimated).
-const BAR_HEIGHT: f32 = 52.0;
-const BAR_BUTTON: f32 = 40.0;
-const BAR_ALPHA: u8 = 184; // 0.72
-/// The dark sheet over the desktop (estimated).
-const BACKDROP_ALPHA: u8 = 224; // 0.88
+
+// The bar, measured off the two screenshots of the original (see MECHANICS.md §6).
+// It is a band the full width of the window, not a floating pill: rows 988..1024 of a
+// 1080-tall screen whose work area ends at 1043.
+/// Height of the band.
+const BAR_HEIGHT: f32 = 37.0;
+/// Gap between the bottom of the band and the bottom of the window.
+const BAR_BOTTOM_GAP: f32 = 19.0;
+const BAR_BUTTON: f32 = 34.0;
+/// The band reads as 0.81 black over the desktop where the sheet behind it is 0.50, so
+/// this is what it adds on top: 1 - (1-0.81)/(1-0.50).
+const BAR_ALPHA: u8 = 158; // 0.62
+/// The dark sheet over the desktop, **measured** from two screenshots of the original:
+/// the same desktop with the viewer open over it and without it. Comparing the two
+/// pixel by pixel over three regions that did not change gives
+/// `result = 0.497 × original − 0.40`, so the sheet is pure black — the intercept is
+/// zero, there is no tint — at very close to half opacity. This replaced an earlier
+/// guess of 0.88, which made the desktop behind all but disappear.
+const BACKDROP_OPACITY_DEFAULT: f32 = 0.50;
 
 pub const APP_NAME: &str = "Lumen Viewer";
 
@@ -141,6 +157,9 @@ fn main() -> eframe::Result {
         None => !shooting,
     };
 
+    // Only a window that really covers everything counts as full screen here; starting
+    // maximised, as the setting means, leaves F11 free to go there.
+    let really_fullscreen = args.fullscreen == Some(true);
     let fullscreen = args
         .fullscreen
         .unwrap_or(settings.fullscreen_startup && !shooting && !starts_at_home);
@@ -166,8 +185,14 @@ fn main() -> eframe::Result {
         {
             viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
         }
-    } else if fullscreen {
+    } else if really_fullscreen {
+        // Asked for in so many words on the command line: really cover everything.
         viewport = viewport.with_fullscreen(true);
+    } else if fullscreen {
+        // The setting, which in the original means maximised rather than truly full
+        // screen: measured, its sheet stops at y=1045 of a 1080-tall screen and leaves
+        // the task bar visible and usable. F11 still goes to real full screen.
+        viewport = viewport.with_maximized(true);
     } else if !starts_at_home {
         // A photo in a window still fills the screen; the home screen keeps the size
         // set above so it reads as a normal application.
@@ -189,7 +214,7 @@ fn main() -> eframe::Result {
                 cc,
                 args,
                 settings,
-                fullscreen,
+                really_fullscreen,
                 starts_at_home,
             )))
         }),
@@ -241,6 +266,11 @@ struct Viewer {
     index: usize,
     cache: HashMap<PathBuf, Arc<Photo>>,
     pending: HashSet<PathBuf>,
+    /// The folder's photos as a strip of small pictures above the bar. Its own worker,
+    /// so a thumbnail being decoded never delays the photo the person is looking at.
+    strip: strip::Strip,
+    /// Whether the strip is shown at all. It appears with the bar and hides with it.
+    show_strip: bool,
     errors: HashMap<PathBuf, String>,
     preloader: Preloader,
     stand_in: Option<Arc<Photo>>,
@@ -324,6 +354,8 @@ impl Viewer {
             settings,
             files,
             index,
+            strip: strip::Strip::new(),
+            show_strip: settings.filmstrip,
             cache: HashMap::new(),
             pending: HashSet::new(),
             errors: HashMap::new(),
@@ -539,6 +571,7 @@ impl Viewer {
             Ok(()) => {
                 self.cache.remove(&path);
                 self.files.retain(|p| p != &path);
+                self.strip.clear();
                 self.prepared = None;
                 if self.files.is_empty() {
                     self.notice = Some(("No quedan fotos en la carpeta".into(), now));
@@ -764,7 +797,25 @@ impl eframe::App for Viewer {
 
         let now = ctx.input(|i| i.time);
         let screen = ui.max_rect();
-        let view = screen.size();
+        // The photo lives above the bar, not behind it. Measured on the original: the
+        // photo is centred at y=502 of a 1043-tall work area whose band starts at 988,
+        // so the picture never runs under the controls. The margin is approximate — one
+        // screenshot is not enough to pin it down — but the reserved band is not.
+        let reserved = BAR_BOTTOM_GAP
+            + BAR_HEIGHT
+            + if self.show_strip && self.files.len() > 1 {
+                strip::STRIP_HEIGHT
+            } else {
+                0.0
+            };
+        let stage = Rect::from_min_max(
+            screen.min + Vec2::splat(PHOTO_MARGIN),
+            Pos2::new(
+                screen.right() - PHOTO_MARGIN,
+                screen.bottom() - reserved - PHOTO_MARGIN,
+            ),
+        );
+        let view = stage.size();
         let shooting = self.screenshot.is_some();
 
         // Paint again next frame only while something is actually moving: a zoom
@@ -773,7 +824,12 @@ impl eframe::App for Viewer {
         // long as the window stayed open, even sitting idle on one photo.
         let bar_settling = self.settings.auto_hide_actionbar
             && now - self.last_move_time < BAR_HIDE_DELAY + BAR_FADE;
-        if shooting || self.anim.is_some() || !self.pending.is_empty() || bar_settling {
+        if shooting
+            || self.anim.is_some()
+            || !self.pending.is_empty()
+            || bar_settling
+            || (self.show_strip && self.strip.waiting())
+        {
             ctx.request_repaint();
         }
 
@@ -916,7 +972,7 @@ impl eframe::App for Viewer {
             {
                 let painter = ui.painter().clone();
                 let backdrop = if self.settings.transparent_background {
-                    Color32::from_black_alpha(BACKDROP_ALPHA)
+                    Color32::from_black_alpha(self.settings.backdrop_alpha())
                 } else {
                     Color32::from_rgb(8, 8, 8)
                 };
@@ -960,6 +1016,12 @@ impl eframe::App for Viewer {
                     if drag.double_clicked() && !modal_open {
                         self.toggle_actual_size(now);
                     }
+                    // A click on the backdrop brings the bar back instead of doing
+                    // nothing, so reaching for a control that has hidden itself always
+                    // works whether or not the pointer happened to move first.
+                    if drag.clicked() && !modal_open {
+                        self.last_move_time = now;
+                    }
                     let slack = Vec2::new(
                         ((drawn.x - view.x) * 0.5).max(0.0),
                         ((drawn.y - view.y) * 0.5).max(0.0),
@@ -986,7 +1048,7 @@ impl eframe::App for Viewer {
                     self.ensure_texture(ui.ctx(), &photo, unrotated_width);
 
                     if let Some(prepared) = &self.prepared {
-                        let centre = screen.center() + self.pan;
+                        let centre = stage.center() + self.pan;
                         let half = drawn * 0.5;
                         let corners = [
                             Vec2::new(-half.x, -half.y),
@@ -1070,6 +1132,33 @@ impl eframe::App for Viewer {
                 } as f32;
 
                 if fade > 0.01 {
+                    // The strip sits directly on top of the band and comes and goes with
+                    // it, so the photo is never permanently sharing the window.
+                    if self.show_strip && self.files.len() > 1 {
+                        let band_top = screen.bottom() - BAR_BOTTOM_GAP - BAR_HEIGHT;
+                        let area = Rect::from_min_max(
+                            Pos2::new(screen.left(), band_top - strip::STRIP_HEIGHT),
+                            Pos2::new(screen.right(), band_top),
+                        );
+                        let files = std::mem::take(&mut self.files);
+                        let picked = self.strip.draw(
+                            ui,
+                            &ctx,
+                            area,
+                            &files,
+                            self.index,
+                            fade,
+                            fade > 0.9 && !self.confirm_delete,
+                        );
+                        self.files = files;
+                        if let Some(i) = picked {
+                            let delta = i as i32 - self.index as i32;
+                            if delta != 0 {
+                                self.go(delta);
+                            }
+                            self.last_move_time = now;
+                        }
+                    }
                     self.draw_bar(ui, screen, fade, zoom_percent, photo.clone(), view, now);
                 }
 
@@ -1129,6 +1218,7 @@ impl Viewer {
         self.files = loader::folder_list(&canonical);
         self.index = self.files.iter().position(|p| p == &canonical).unwrap_or(0);
         self.stand_in = None;
+        self.strip.clear();
         self.enter_photo_screen(ctx);
         self.request_neighbours();
         if self.settings.fullscreen_startup {
@@ -1221,26 +1311,33 @@ impl Viewer {
         let label_width = 58.0;
         let width: f32 = actions.iter().map(|a| a.slot_width()).sum::<f32>() + label_width + 24.0;
 
+        // A band right across the window, as the original draws it — not a pill floating
+        // in the middle. The controls sit centred inside it.
+        let band = Rect::from_min_max(
+            Pos2::new(screen.left(), screen.bottom() - BAR_BOTTOM_GAP - BAR_HEIGHT),
+            Pos2::new(screen.right(), screen.bottom() - BAR_BOTTOM_GAP),
+        );
         let bar = Rect::from_center_size(
-            Pos2::new(screen.center().x, screen.bottom() - BAR_HEIGHT * 0.5 - 28.0),
+            Pos2::new(screen.center().x, band.center().y),
             Vec2::new(width, BAR_HEIGHT),
         );
         let painter = ui.painter().clone();
         painter.rect_filled(
-            bar,
-            BAR_HEIGHT * 0.5,
+            band,
+            0.0,
             Color32::from_black_alpha((BAR_ALPHA as f32 * fade) as u8),
-        );
-        painter.rect_stroke(
-            bar,
-            BAR_HEIGHT * 0.5,
-            Stroke::new(1.0, Color32::from_white_alpha((28.0 * fade) as u8)),
-            StrokeKind::Inside,
         );
 
         let ink = Color32::from_white_alpha((228.0 * fade) as u8);
         let zoom_label = format!("{}%", zoom_percent.round() as i64);
         let mut x = bar.left() + 12.0;
+
+        // A button nobody can see must not be clickable. While the bar fades out it is
+        // still painted, and its slots used to stay live the whole way down: a click in
+        // what looked like empty darkness landed on whichever button was underneath —
+        // Cerrar and Pantalla completa sit together at the right-hand end, and the
+        // wastebasket is only two along.
+        let interactive = fade > 0.9;
 
         for (i, action) in actions.iter().copied().enumerate() {
             let slot = Rect::from_min_size(
@@ -1254,14 +1351,22 @@ impl Viewer {
                 continue;
             }
 
+            // The original outlines each control with a thin rounded box rather than
+            // leaving the glyph floating on the band.
+            let key = slot.shrink2(Vec2::new(3.0, 6.0));
+            let outline = Stroke::new(1.0, Color32::from_white_alpha((70.0 * fade) as u8));
+
+            if !interactive {
+                painter.rect_stroke(key, 4.0, outline, StrokeKind::Inside);
+                draw_icon(&painter, action, slot, ink);
+                continue;
+            }
+
             let response = ui.interact(slot, egui::Id::unique(("lumen-bar", i)), Sense::click());
             if response.hovered() {
-                painter.circle_filled(
-                    slot.center(),
-                    BAR_BUTTON * 0.45,
-                    Color32::from_white_alpha((36.0 * fade) as u8),
-                );
+                painter.rect_filled(key, 4.0, Color32::from_white_alpha((34.0 * fade) as u8));
             }
+            painter.rect_stroke(key, 4.0, outline, StrokeKind::Inside);
             draw_icon(&painter, action, slot, ink);
             if response.hovered() && fade > 0.9 {
                 painter.text(

@@ -103,8 +103,40 @@ The program carries two extension tables, a lower-case one at 0x758f40 and a dis
 
 | Thing | What this build uses | Why |
 |---|---|---|
-| Opacity of the dark backdrop over the desktop | black at 88 % (`alpha 224/255`) | there is no single alpha to read. `sub_4fec60` (0x4fec60) switches the transparent background on by adding `WS_EX_LAYERED` (0x80000) to the window's extended style and then presenting through `UpdateLayeredWindow`, which both resolve by hand in `sub_4feaf0` (0x4feaf0). That is *per-pixel* transparency: the darkness lives in the alpha channel of the skin bitmap, in resources the built-in parser does not decode. `SetLayeredWindowAttributes`, the call that would carry one global alpha, is only the fallback and gets no literal. |
-| Opacity / size of the action bar itself | black at 72 %, 52 px tall, 40 px buttons | no layout constants were found; the skin geometry lives in resources the built-in parser does not decode |
+| Opacity of the dark backdrop over the desktop | **measured: black at 50 %** — see §7 | there is no single alpha to read. `sub_4fec60` (0x4fec60) switches the transparent background on by adding `WS_EX_LAYERED` (0x80000) to the window's extended style and then presenting through `UpdateLayeredWindow`, which both resolve by hand in `sub_4feaf0` (0x4feaf0). That is *per-pixel* transparency: the darkness lives in the alpha channel of the skin bitmap, in resources the built-in parser does not decode. `SetLayeredWindowAttributes`, the call that would carry one global alpha, is only the fallback and gets no literal. |
+| Opacity / size of the action bar itself | **measured: 81 % black, 37 px tall, full width** — see §7 | no layout constants were found; the skin geometry lives in resources the built-in parser does not decode |
 | Bar re-appears when the pointer is inside the bottom 160 px, or whenever the mouse moves | yes | the 2.0 s hide delay is sourced, the trigger area is not |
 | Per-notch zoom animation | 0.12 s | see §2 |
 | Pre-loading of the next and previous photo | one worker thread, 3 decoded photos kept | the original pre-loads (its menus mention `UpdateNext`), but no size or count constant was found |
+
+
+## 7. Measured from the running program, not from its code
+
+Two screenshots of the same desktop settled what the binary would not say: one with the
+original's viewer open over a folder window, one of the same folder window alone. Where
+nothing else changed between the two, every pixel obeys `result = original × (1 − alpha)`,
+so the sheet's alpha can simply be read off.
+
+Fitting a line over a region of ~350 000 pixels that is identical in both gives
+
+    result = 0.497 × original − 0.40
+
+The slope is the alpha and the intercept says what colour is being laid over the desktop.
+At −0.40 out of 255 the intercept is zero: the sheet is **pure black, no tint, at 50 %**.
+Three separate regions — the folder window's sidebar, its tab strip and its preview pane —
+agree to within 0.01. The earlier guess of 88 % was nearly twice too dark, which is what
+made the viewer feel heavy.
+
+The same pair of screenshots gives the rest of the layout, on a 1919 × 1079 screen:
+
+| Thing | Measured | Note |
+|---|---|---|
+| Bottom of the darkened area | y = 1045 | the task bar below it is **not covered**: the viewer is maximised over the work area, not truly full screen |
+| Action bar band | y = 988 … 1024, full window width | a band, not a floating pill |
+| Band opacity | 81 % black over the desktop | 62 % on top of the 50 % sheet |
+| Gap below the band | 19 px | |
+| Photo | centred at y = 502, 883 px tall | it never runs under the band; the margin around it is approximate, one screenshot cannot pin it down |
+
+The original's viewer has **no strip of thumbnails** — what looks like one along the bottom
+of the screenshot is the Windows task bar showing through. The strip in this build is an
+addition, asked for, and can be turned off with `filmstrip` in the settings file.
