@@ -43,6 +43,10 @@ const ZOOM_ANIM_STEP: f64 = 0.12;
 const BAR_HIDE_DELAY: f64 = 2.0;
 /// How long the bar takes to fade in or out (data 0x735c38).
 const BAR_FADE: f64 = 0.5;
+/// How long the file's name stays up after a photo opens or changes, and how long it
+/// then takes to fade away.
+const NAME_SHOW: f64 = 3.0;
+const NAME_FADE: f64 = 0.6;
 /// Breathing room around the photo, so it never touches the edge of the window.
 const PHOTO_MARGIN: f32 = 14.0;
 /// Pointer this close to the bottom edge wakes the bar up (estimated).
@@ -298,6 +302,12 @@ struct Viewer {
     maximised: bool,
     /// What the window's frame was last set to, so it is only changed when it differs.
     decorated: bool,
+    /// Which photo the name on screen belongs to, and when it went up. Comparing the
+    /// path each frame means every way of changing photo — the arrows, the strip, the
+    /// bin, opening a file — raises it, with nothing to remember at each of those
+    /// places and nothing for a new one to forget.
+    named: Option<PathBuf>,
+    name_at: f64,
     /// The area painted last frame. The viewer only asks for frames when something is
     /// moving, so a window that changes size — restored from minimised, maximised,
     /// snapped to an edge — would otherwise keep showing what was painted at the old
@@ -394,6 +404,8 @@ impl Viewer {
             fullscreen,
             maximised,
             decorated: starts_at_home,
+            named: None,
+            name_at: 0.0,
             painted: Rect::ZERO,
             notice: None,
             wheel_accum: 0.0,
@@ -950,7 +962,16 @@ impl eframe::App for Viewer {
         // long as the window stayed open, even sitting idle on one photo.
         let bar_settling = self.settings.auto_hide_actionbar
             && now - self.last_move_time < BAR_HIDE_DELAY + BAR_FADE;
-        if screen != self.painted {
+        // The name goes up whenever the photo under it is a different one.
+        let showing = self.current_path();
+        if showing != self.named {
+            self.named = showing;
+            self.name_at = now;
+        }
+        let name_age = now - self.name_at;
+        let naming = self.named.is_some() && name_age < NAME_SHOW + NAME_FADE;
+
+        if naming || screen != self.painted {
             self.painted = screen;
             ctx.request_repaint();
         }
@@ -1023,16 +1044,20 @@ impl eframe::App for Viewer {
         // away: being stuck on a corrupt JPEG with no way to step past it is worse than
         // the error itself. Only zooming needs a photo, because it needs its size.
         if !shooting {
-            let (left, right, escape, enter, f11, plus, minus, del, notches, ctrl) =
-                ctx.input(|i| {
+            let (left, right, escape, enter, f11, zoom_in, zoom_out, del, notches, ctrl) = ctx
+                .input(|i| {
                     (
                         i.key_pressed(egui::Key::ArrowLeft),
                         i.key_pressed(egui::Key::ArrowRight),
                         i.key_pressed(egui::Key::Escape),
                         i.key_pressed(egui::Key::Enter),
                         i.key_pressed(egui::Key::F11),
-                        i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
-                        i.key_pressed(egui::Key::Minus),
+                        // Up and + do the same thing, as do Down and -: the arrows are
+                        // where the hand already is after walking the folder sideways.
+                        i.key_pressed(egui::Key::ArrowUp)
+                            || i.key_pressed(egui::Key::Plus)
+                            || i.key_pressed(egui::Key::Equals),
+                        i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::Minus),
                         i.key_pressed(egui::Key::Delete),
                         wheel_notches(i),
                         i.modifiers.ctrl,
@@ -1073,10 +1098,10 @@ impl eframe::App for Viewer {
                 }
 
                 if let Some(photo) = photo.clone() {
-                    if plus {
+                    if zoom_in {
                         self.zoom_by(1.0, &photo, stage, None, now);
                     }
-                    if minus {
+                    if zoom_out {
                         self.zoom_by(-1.0, &photo, stage, None, now);
                     }
                 }
@@ -1264,21 +1289,9 @@ impl eframe::App for Viewer {
                     );
                 }
 
-                // ---- the status line, like the original's status field ----
-                if let Some(path) = self.current_path() {
-                    let name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    painter.text(
-                        screen.left_top() + Vec2::new(26.0, 20.0),
-                        Align2::LEFT_TOP,
-                        format!("{name}   ({} de {})", self.index + 1, self.files.len()),
-                        FontId::proportional(14.0),
-                        Color32::from_white_alpha(150),
-                    );
-                }
+                // The name used to sit up here for as long as the photo was open. It
+                // now appears over the controls for a moment when the photo changes
+                // (see `naming` below), so there is nothing permanent on the picture.
 
                 // ---- the floating bar that hides itself ------------------
                 let near_bottom = pointer
@@ -1368,6 +1381,48 @@ impl eframe::App for Viewer {
                         }
                     }
                     self.draw_bar(ui, screen, fade, zoom_percent, photo.clone(), stage, now);
+                }
+
+                // The file's name, over the controls, for a moment after it changes.
+                // It sits above the strip when there is one, so it never lands on the
+                // thumbnails, and it comes up whether or not the bar is awake: the point
+                // is to say what you are looking at the instant it changes.
+                if naming {
+                    if let Some(path) = self.named.clone() {
+                        let settle =
+                            ((NAME_SHOW + NAME_FADE - name_age) / NAME_FADE).clamp(0.0, 1.0) as f32;
+                        let mut baseline = screen.bottom() - BAR_BOTTOM_GAP - BAR_HEIGHT - 14.0;
+                        if self.show_strip && self.files.len() > 1 {
+                            baseline -= strip::STRIP_HEIGHT;
+                        }
+                        let label = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let at = Pos2::new(screen.center().x, baseline);
+                        let font = FontId::proportional(16.0);
+                        // The photo fills the stage, so this always lands on it. A dark
+                        // pill behind the text keeps it readable over a pale picture and
+                        // makes it read as a deliberate label rather than an accident.
+                        let galley =
+                            painter.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE);
+                        let pill = Rect::from_center_size(
+                            Pos2::new(at.x, at.y - galley.size().y * 0.5),
+                            galley.size() + Vec2::new(22.0, 10.0),
+                        );
+                        painter.rect_filled(
+                            pill,
+                            pill.height() * 0.5,
+                            Color32::from_black_alpha((165.0 * settle) as u8),
+                        );
+                        painter.text(
+                            at,
+                            Align2::CENTER_BOTTOM,
+                            &label,
+                            font,
+                            Color32::from_white_alpha((240.0 * settle) as u8),
+                        );
+                    }
                 }
 
                 if self.show_settings {
