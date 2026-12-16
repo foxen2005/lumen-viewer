@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "values": [
+    { "name": "mouse wheel zooms by default", "group": "settings", "value": true, "unit": "on/off", "source": "function 0x434a90 (default 1 for 'viewermousewheelzoom', string 0x70c50c)" },
+    { "name": "translucent desktop backdrop by default", "group": "settings", "value": true, "unit": "on/off", "source": "function 0x434a90 (default 1 for 'ViewerTransparentBackground', string 0x70cc58)" },
+    { "name": "auto-hide action bar by default", "group": "settings", "value": true, "unit": "on/off", "source": "function 0x434a90 (default 1 for 'ViewerAutoHideActionbar', string 0x70cc74)" },
+    { "name": "start in fullscreen by default", "group": "settings", "value": true, "unit": "on/off", "source": "function 0x434a90 (default 1 for 'ViewerFullscreenStartup', string 0x70da80)" },
+    { "name": "colour management by default", "group": "settings", "value": false, "unit": "on/off", "source": "function 0x434a90 (default 0 for 'EnableColorManagement', string 0x70da98)" },
+    { "name": "settings are read once while the window is built", "group": "settings", "value": "at startup", "source": "function 0x4238f0 (reads both flags into +0x259 and +0x25a)" },
+    { "name": "ctrl inverts the mouse wheel meaning", "group": "controls", "value": true, "unit": "on/off", "source": "resource XML 0x7b8004, option text 'Zoom with mousewheel (hold Ctrl to navigate)'" },
+
+    { "name": "fit to window sentinel", "group": "zoom", "value": -1.0, "unit": "scale", "source": "data 0x735bf0 (f32) used by function 0x41a710; f64 twin 0x735b88 used by function 0x4238f0" },
+    { "name": "zoom factor per wheel notch", "group": "zoom", "value": 1.15, "unit": "multiplier", "source": "data 0x736708 as the base of the power loop in function 0x42fd20" },
+    { "name": "smallest zoom scale", "group": "zoom", "value": 0.01, "unit": "scale", "source": "data 0x7362f0, low clamp in functions 0x42fbd0 and 0x42fd20" },
+    { "name": "largest zoom scale", "group": "zoom", "value": 100.0, "unit": "scale", "source": "data 0x735bb4 (f32) / 0x735868 (f64), high clamp in functions 0x42fbd0 and 0x42fd20" },
+    { "name": "zoom shown as percent", "group": "zoom", "value": 100.0, "unit": "multiplier of the scale", "source": "data 0x735868 multiplied before the rounding into +0x58 in function 0x42f480" },
+    { "name": "actual size", "group": "zoom", "value": 1.0, "unit": "scale", "source": "widget 'ss/actualsize' handled in function 0x42f480" },
+    { "name": "zoom animation, fit to actual size", "group": "zoom", "value": 0.6, "unit": "s", "source": "data 0x736440 added to the current time in function 0x42fbd0" },
+    { "name": "zoom animation per wheel notch", "group": "zoom", "value": 0.12, "unit": "s", "estimated": true },
+    { "name": "picture centred in the view", "group": "layout", "value": 0.5, "unit": "fraction", "source": "data 0x6e34d8 in function 0x42f480" },
+
+    { "name": "action bar hide delay", "group": "action bar", "value": 2.0, "unit": "s", "source": "data 0x735918 in function 0x429b10 (children of 'ss/actions' and 'ss/statustext')" },
+    { "name": "action bar fade length", "group": "action bar", "value": 0.5, "unit": "s", "source": "data 0x735c38 given to the opacity animator in function 0x42c4c0" },
+    { "name": "action bar wake-up zone above the bottom edge", "group": "action bar", "value": 160.0, "unit": "px", "estimated": true },
+    { "name": "action bar height", "group": "action bar", "value": 52.0, "unit": "px", "estimated": true },
+    { "name": "action bar button size", "group": "action bar", "value": 40.0, "unit": "px", "estimated": true },
+    { "name": "action bar opacity", "group": "action bar", "value": 0.72, "unit": "fraction", "estimated": true },
+
+    { "name": "backdrop colour", "group": "appearance", "value": "black", "estimated": true },
+    { "name": "backdrop opacity", "group": "appearance", "value": 0.88, "unit": "fraction", "estimated": true },
+    { "name": "window has no border or title bar", "group": "appearance", "value": true, "unit": "on/off", "source": "function 0x4238f0 builds the viewer window with its own skinned widgets ('ss/skirt', 'ss/actions')" },
+
+    { "name": "rotate step", "group": "editing", "value": 90, "unit": "degrees", "source": "format string 'rotate(%d)' at 0x70e110 used by functions 0x438aa0 and 0x439070; widgets 'ss/rotate_cw' and 'ss/rotate_ccw'" },
+    { "name": "photos are read from the folder of the opened photo", "group": "navigation", "value": "sorted by name", "estimated": true },
+    { "name": "neighbouring photos kept decoded", "group": "navigation", "value": 3, "unit": "photos", "estimated": true },
+    { "name": "file types read", "group": "files", "value": "jpg, jpeg, png, gif, bmp, webp, tif, tiff", "source": "extension tables at 0x758f40 and 0x759ce0" },
+    { "name": "EXIF orientation applied when opening", "group": "files", "value": true, "unit": "on/off", "source": "the program reads EXIF tags such as 'DigitalZoomRatio' at 0x711e58 from the same metadata reader" },
+
+    { "name": "slideshow hold (not built)", "group": "slideshow", "value": 4.0, "unit": "s", "source": "data 0x70b910 in function 0x42c4c0" },
+    { "name": "slideshow cross-fade (not built)", "group": "slideshow", "value": 1.0, "unit": "s", "source": "data 0x70b908 in function 0x42c4c0" }
+  ]
+}

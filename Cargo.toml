@@ -1,0 +1,30 @@
+[package]
+name = "lumen_viewer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.38.1"
+image = "0.25.10"
+kamadak-exif = "0.6.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+trash = "5.4.2"
+
+# Flat, read-only views of design and camera files.
+ag-psd = "0.3.0"        # .psd / .psb — the flattened composite only
+rawler = "0.8.0"        # camera raw: CR2, NEF, ARW, DNG, RAF, ORF...
+pdfium-render = "0.9.7" # .ai — Illustrator files are PDF inside
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+# HEIC and AVIF go through Windows' own imaging component rather than a bundled
+# C library, so there is nothing extra to build and nothing extra to ship.
+windows = { version = "0.62", features = [
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+] }

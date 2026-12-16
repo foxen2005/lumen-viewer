@@ -1,0 +1,1452 @@
+// Lumen Viewer — a clean-room photo viewer for Windows with the feel of the old
+// Picasa Photo Viewer: a dark translucent sheet over the desktop, the photo centred on it,
+// and a floating bar that gets out of the way.
+//
+// Nothing here is taken from that program: the numbers it uses are written down in
+// MECHANICS.md with the address they were read from, and the code was written from that sheet.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod clipboard;
+mod formats;
+mod home;
+mod loader;
+mod places;
+mod settings;
+mod shell;
+mod wic;
+
+use eframe::egui;
+use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use loader::{Photo, Preloader};
+use settings::Settings;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// ---------------------------------------------------------------------------
+// Numbers from the mechanics sheet. See MECHANICS.md for where each one was read.
+// ---------------------------------------------------------------------------
+
+/// Zoom factor for one wheel notch or one press of + / -  (data 0x736708).
+const ZOOM_STEP: f32 = 1.15;
+/// Clamps on the zoom scale (data 0x7362f0 and 0x735bb4).
+const ZOOM_MIN: f32 = 0.01;
+const ZOOM_MAX: f32 = 100.0;
+/// Seconds for the fit <-> actual size animation (data 0x736440).
+const ZOOM_ANIM_TOGGLE: f64 = 0.6;
+/// Seconds for a single wheel notch (estimated, see MECHANICS.md §2).
+const ZOOM_ANIM_STEP: f64 = 0.12;
+/// The bar hides itself this long after the mouse stops (data 0x735918).
+const BAR_HIDE_DELAY: f64 = 2.0;
+/// How long the bar takes to fade in or out (data 0x735c38).
+const BAR_FADE: f64 = 0.5;
+/// Pointer this close to the bottom edge wakes the bar up (estimated).
+const BAR_WAKE_ZONE: f32 = 160.0;
+/// Geometry and opacity of the bar itself (estimated).
+const BAR_HEIGHT: f32 = 52.0;
+const BAR_BUTTON: f32 = 40.0;
+const BAR_ALPHA: u8 = 184; // 0.72
+/// The dark sheet over the desktop (estimated).
+const BACKDROP_ALPHA: u8 = 224; // 0.88
+
+pub const APP_NAME: &str = "Lumen Viewer";
+
+// ---------------------------------------------------------------------------
+
+struct Args {
+    /// A photo, or a folder (that is what the folder context menu passes).
+    target: Option<PathBuf>,
+    screenshot: Option<PathBuf>,
+    fullscreen: Option<bool>,
+}
+
+/// Work that finishes without ever opening a window.
+enum Immediate {
+    RegisterShell,
+    UnregisterShell,
+}
+
+fn parse_args() -> (Args, Option<Immediate>) {
+    let mut args = Args {
+        target: None,
+        screenshot: None,
+        fullscreen: None,
+    };
+    let mut immediate = None;
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--screenshot" => args.screenshot = it.next().map(PathBuf::from),
+            "--fullscreen" => args.fullscreen = Some(true),
+            "--windowed" => args.fullscreen = Some(false),
+            "--register-shell" => immediate = Some(Immediate::RegisterShell),
+            "--unregister-shell" => immediate = Some(Immediate::UnregisterShell),
+            "--help" | "-h" => {
+                println!(
+                    "{APP_NAME}\n\n  \
+                     lumen_viewer <foto>             abre una foto\n  \
+                     lumen_viewer <carpeta>          abre el inicio en esa carpeta\n  \
+                     lumen_viewer                    abre el inicio\n  \
+                     lumen_viewer --fullscreen       fuerza pantalla completa\n  \
+                     lumen_viewer --windowed         fuerza ventana\n  \
+                     lumen_viewer --register-shell   añade «Abrir en Lumen Viewer» a las carpetas\n  \
+                     lumen_viewer --unregister-shell lo quita\n  \
+                     lumen_viewer --screenshot <png> dibuja unos cuadros, guarda una imagen y sale\n"
+                );
+                std::process::exit(0);
+            }
+            other if !other.starts_with("--") => args.target = Some(PathBuf::from(other)),
+            _ => {}
+        }
+    }
+    (args, immediate)
+}
+
+fn main() -> eframe::Result {
+    let (args, immediate) = parse_args();
+
+    // Registering the context menu is a one-shot job for an installer; it must not
+    // flash a window on its way past.
+    if let Some(job) = immediate {
+        let outcome = match job {
+            Immediate::RegisterShell => shell::register(),
+            Immediate::UnregisterShell => shell::unregister(),
+        };
+        return match outcome {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        };
+    }
+
+    let settings = Settings::load();
+    settings.save();
+    let shooting = args.screenshot.is_some();
+
+    // No photo to show means the home screen, and the home screen is an ordinary
+    // window: the translucent sheet and the full-screen start belong to a photo
+    // covering the desktop, not to a list of folders.
+    let starts_at_home = !shooting
+        && !args
+            .target
+            .as_ref()
+            .is_some_and(|p| p.is_file() && loader::is_supported(p));
+
+    let fullscreen = args
+        .fullscreen
+        .unwrap_or(settings.fullscreen_startup && !shooting && !starts_at_home);
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(APP_NAME)
+        .with_app_id("lumen_viewer")
+        .with_decorations(starts_at_home)
+        .with_transparent(settings.transparent_background && !starts_at_home);
+
+    if starts_at_home {
+        viewport = viewport
+            .with_inner_size(Vec2::new(1100.0, 720.0))
+            .with_min_inner_size(Vec2::new(640.0, 420.0));
+    }
+
+    if shooting {
+        // A check must never steal focus or cover what the person is doing.
+        viewport = viewport
+            .with_inner_size(Vec2::new(1280.0, 800.0))
+            .with_active(false);
+        #[cfg(target_os = "windows")]
+        {
+            viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
+        }
+    } else if fullscreen {
+        viewport = viewport.with_fullscreen(true);
+    } else if !starts_at_home {
+        // A photo in a window still fills the screen; the home screen keeps the size
+        // set above so it reads as a normal application.
+        viewport = viewport
+            .with_inner_size(Vec2::new(1280.0, 800.0))
+            .with_maximized(true);
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        APP_NAME,
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(Viewer::new(
+                cc,
+                args,
+                settings,
+                fullscreen,
+                starts_at_home,
+            )))
+        }),
+    )
+}
+
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// The original keeps -1.0 in its zoom field to mean "fit the window" (data 0x735bf0).
+    Fit,
+    Manual(f32),
+}
+
+struct Anim {
+    from: f32,
+    to: f32,
+    start: f64,
+    seconds: f64,
+}
+
+struct Prepared {
+    tex: egui::TextureHandle,
+    width: usize,
+}
+
+/// Which of the two faces the window is showing.
+#[derive(Clone, Copy, PartialEq)]
+enum Screen {
+    /// A photo over the desktop: what opening a picture gives you.
+    Photo,
+    /// The launcher: what opening the program on its own gives you.
+    Home,
+}
+
+struct Viewer {
+    screen: Screen,
+    home: home::Home,
+    /// True when this window started at the home screen, so Esc goes back there
+    /// instead of closing the program.
+    home_is_base: bool,
+    settings: Settings,
+    files: Vec<PathBuf>,
+    index: usize,
+    cache: HashMap<PathBuf, Arc<Photo>>,
+    pending: HashSet<PathBuf>,
+    errors: HashMap<PathBuf, String>,
+    preloader: Preloader,
+    stand_in: Option<Arc<Photo>>,
+    prepared: Option<Prepared>,
+    prepared_for: Option<PathBuf>,
+    rotation: i32,
+    mode: Mode,
+    shown_scale: f32,
+    anim: Option<Anim>,
+    pan: Vec2,
+    last_pointer: Option<Pos2>,
+    last_move_time: f64,
+    confirm_delete: bool,
+    show_settings: bool,
+    fullscreen: bool,
+    notice: Option<(String, f64)>,
+    wheel_accum: f32,
+    screenshot: Option<PathBuf>,
+    frames: u64,
+    shot_requested: bool,
+    shot_done: Arc<AtomicBool>,
+}
+
+impl Viewer {
+    fn new(
+        _cc: &eframe::CreationContext<'_>,
+        args: Args,
+        settings: Settings,
+        fullscreen: bool,
+        starts_at_home: bool,
+    ) -> Self {
+        let preloader = Preloader::new();
+        let mut files = Vec::new();
+        let mut index = 0;
+        let mut stand_in = None;
+        let mut home = home::Home::new();
+
+        match args.target.as_ref().filter(|p| p.exists()) {
+            // A folder: the context menu's "Abrir en Lumen Viewer", or a folder dropped
+            // on the program. Show what is in it and let the person choose.
+            Some(folder) if folder.is_dir() => {
+                let canonical = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+                home.open_folder(&canonical);
+            }
+            Some(photo) => {
+                let canonical = photo.canonicalize().unwrap_or_else(|_| photo.clone());
+                files = loader::folder_list(&canonical);
+                index = files.iter().position(|p| p == &canonical).unwrap_or(0);
+            }
+            None if args.screenshot.is_some() => {
+                // Nothing to open: draw a stand-in so the picture is never blank.
+                stand_in = Some(Arc::new(loader::placeholder_photo(1024, 683)));
+            }
+            None => {}
+        }
+
+        let mut viewer = Self {
+            screen: if starts_at_home {
+                Screen::Home
+            } else {
+                Screen::Photo
+            },
+            home,
+            home_is_base: starts_at_home,
+            settings,
+            files,
+            index,
+            cache: HashMap::new(),
+            pending: HashSet::new(),
+            errors: HashMap::new(),
+            preloader,
+            stand_in,
+            prepared: None,
+            prepared_for: None,
+            rotation: 0,
+            mode: Mode::Fit,
+            shown_scale: 1.0,
+            anim: None,
+            pan: Vec2::ZERO,
+            last_pointer: None,
+            last_move_time: 0.0,
+            confirm_delete: false,
+            show_settings: false,
+            fullscreen,
+            notice: None,
+            wheel_accum: 0.0,
+            screenshot: args.screenshot,
+            frames: 0,
+            shot_requested: false,
+            shot_done: Arc::new(AtomicBool::new(false)),
+        };
+        viewer.request_neighbours();
+        viewer
+    }
+
+    // --- photos -----------------------------------------------------------
+
+    fn current_path(&self) -> Option<PathBuf> {
+        self.files.get(self.index).cloned()
+    }
+
+    fn current_photo(&self) -> Option<Arc<Photo>> {
+        match self.current_path() {
+            Some(path) => self.cache.get(&path).cloned(),
+            None => self.stand_in.clone(),
+        }
+    }
+
+    /// Ask the worker for this photo and for its two neighbours, so stepping is instant.
+    fn request_neighbours(&mut self) {
+        let mut wanted: Vec<PathBuf> = Vec::new();
+        for delta in [0i32, 1, -1] {
+            let i = self.index as i32 + delta;
+            if i < 0 {
+                continue;
+            }
+            if let Some(path) = self.files.get(i as usize) {
+                wanted.push(path.clone());
+            }
+        }
+        for path in &wanted {
+            if !self.cache.contains_key(path)
+                && !self.errors.contains_key(path)
+                && self.pending.insert(path.clone())
+            {
+                self.preloader.request(path.clone());
+            }
+        }
+        // Keep only the photos around the one on screen decoded.
+        let keep: HashSet<PathBuf> = wanted.into_iter().collect();
+        self.cache.retain(|p, _| keep.contains(p));
+    }
+
+    fn pump_loader(&mut self) {
+        while let Some((path, outcome)) = self.preloader.poll() {
+            self.pending.remove(&path);
+            match outcome {
+                Ok(photo) => {
+                    self.cache.insert(path, photo);
+                }
+                Err(why) => {
+                    self.errors.insert(path, why);
+                }
+            }
+        }
+    }
+
+    fn go(&mut self, delta: i32) {
+        if self.files.len() < 2 {
+            return;
+        }
+        let count = self.files.len() as i32;
+        let next = (self.index as i32 + delta).rem_euclid(count);
+        self.index = next as usize;
+        self.rotation = 0;
+        self.mode = Mode::Fit;
+        self.anim = None;
+        self.pan = Vec2::ZERO;
+        self.prepared = None;
+        self.prepared_for = None;
+        self.request_neighbours();
+    }
+
+    // --- zoom -------------------------------------------------------------
+
+    /// Width and height after the quarter turns the person asked for.
+    fn rotated_size(&self, photo: &Photo) -> (f32, f32) {
+        let (w, h) = (photo.width as f32, photo.height as f32);
+        if self.rotation.rem_euclid(2) == 1 {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
+    fn fit_scale(&self, photo: &Photo, view: Vec2) -> f32 {
+        let (w, h) = self.rotated_size(photo);
+        if w <= 0.0 || h <= 0.0 {
+            return 1.0;
+        }
+        (view.x / w).min(view.y / h).min(1.0).max(ZOOM_MIN)
+    }
+
+    fn target_scale(&self, photo: &Photo, view: Vec2) -> f32 {
+        match self.mode {
+            Mode::Fit => self.fit_scale(photo, view),
+            Mode::Manual(s) => s.clamp(ZOOM_MIN, ZOOM_MAX),
+        }
+    }
+
+    fn start_anim(&mut self, mode: Mode, now: f64, seconds: f64) {
+        self.mode = mode;
+        self.anim = Some(Anim {
+            from: self.shown_scale,
+            to: self.shown_scale, // settled once the view size is known, below
+            start: now,
+            seconds,
+        });
+    }
+
+    fn zoom_by(&mut self, notches: f32, photo: &Photo, view: Vec2, at: Option<Pos2>, now: f64) {
+        let from = self.target_scale(photo, view);
+        let to = (from * ZOOM_STEP.powf(notches)).clamp(ZOOM_MIN, ZOOM_MAX);
+        if (to - from).abs() < f32::EPSILON {
+            return;
+        }
+        // Keep the spot under the pointer still while the picture grows around it.
+        if let Some(p) = at {
+            let centre = Pos2::new(view.x * 0.5, view.y * 0.5) + self.pan;
+            let offset = p - centre;
+            self.pan -= offset * (to / from - 1.0);
+        }
+        self.start_anim(Mode::Manual(to), now, ZOOM_ANIM_STEP);
+    }
+
+    fn toggle_actual_size(&mut self, now: f64) {
+        let at_actual = matches!(self.mode, Mode::Manual(s) if (s - 1.0).abs() < 0.001);
+        self.pan = Vec2::ZERO;
+        if at_actual {
+            self.start_anim(Mode::Fit, now, ZOOM_ANIM_TOGGLE);
+        } else {
+            self.start_anim(Mode::Manual(1.0), now, ZOOM_ANIM_TOGGLE);
+        }
+    }
+
+    // --- textures ---------------------------------------------------------
+
+    /// Build (or re-use) the texture for the size the photo is drawn at. Shrinking is done
+    /// on the processor with a good filter, so a 24 MP photo stays clean on screen; the
+    /// drawing itself is a textured quad, so the graphics card does the work each frame.
+    fn ensure_texture(&mut self, ctx: &egui::Context, photo: &Photo, needed_width: f32) {
+        let orig = photo.width.max(1);
+        let needed = needed_width.ceil().max(1.0) as u32;
+        let target = if needed as f32 >= orig as f32 * 0.95 {
+            orig
+        } else {
+            // Quantise so small zoom changes do not rebuild the texture every frame.
+            (needed.div_ceil(256) * 256).clamp(64, orig)
+        };
+        let same_photo = self.prepared_for == self.current_path();
+        if let Some(prepared) = &self.prepared {
+            if same_photo && prepared.width as u32 == target {
+                return;
+            }
+        }
+
+        let height = ((target as u64 * photo.height as u64) / orig as u64).max(1) as u32;
+        let resized;
+        let pixels: &image::RgbaImage = if target == orig {
+            &photo.rgba
+        } else {
+            resized = loader::quality_resize(&photo.rgba, target, height);
+            &resized
+        };
+        let colour = egui::ColorImage::from_rgba_unmultiplied(
+            [pixels.width() as usize, pixels.height() as usize],
+            pixels.as_raw(),
+        );
+        let tex = ctx.load_texture("photo", colour, egui::TextureOptions::LINEAR);
+        self.prepared = Some(Prepared {
+            width: pixels.width() as usize,
+            tex,
+        });
+        self.prepared_for = self.current_path();
+    }
+
+    // --- actions ----------------------------------------------------------
+
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.fullscreen = !self.fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
+    fn delete_current(&mut self, now: f64) {
+        let Some(path) = self.current_path() else {
+            self.confirm_delete = false;
+            return;
+        };
+        match trash::delete(&path) {
+            Ok(()) => {
+                self.cache.remove(&path);
+                self.files.retain(|p| p != &path);
+                self.prepared = None;
+                self.prepared_for = None;
+                if self.files.is_empty() {
+                    self.notice = Some(("No quedan fotos en la carpeta".into(), now));
+                } else {
+                    if self.index >= self.files.len() {
+                        self.index = self.files.len() - 1;
+                    }
+                    self.rotation = 0;
+                    self.mode = Mode::Fit;
+                    self.pan = Vec2::ZERO;
+                    self.request_neighbours();
+                    self.notice = Some(("Enviada a la papelera".into(), now));
+                }
+            }
+            Err(why) => self.notice = Some((format!("No se pudo borrar: {why}"), now)),
+        }
+        self.confirm_delete = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The floating bar
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Prev,
+    Next,
+    ZoomOut,
+    ZoomIn,
+    ActualSize,
+    RotateCcw,
+    RotateCw,
+    Delete,
+    Settings,
+    Fullscreen,
+    Close,
+    Separator,
+}
+
+impl Action {
+    fn tooltip(self) -> &'static str {
+        match self {
+            Action::Prev => "Anterior  (←)",
+            Action::Next => "Siguiente  (→)",
+            Action::ZoomOut => "Alejar  (-)",
+            Action::ZoomIn => "Acercar  (+)",
+            Action::ActualSize => "Tamaño real / ajustar",
+            Action::RotateCcw => "Girar a la izquierda",
+            Action::RotateCw => "Girar a la derecha",
+            Action::Delete => "Enviar a la papelera  (Supr)",
+            Action::Fullscreen => "Pantalla completa  (F11)",
+            Action::Settings => "Ajustes",
+            Action::Close => "Cerrar  (Esc)",
+            Action::Separator => "",
+        }
+    }
+
+    fn slot_width(self) -> f32 {
+        match self {
+            Action::Separator => 14.0,
+            _ => BAR_BUTTON,
+        }
+    }
+}
+
+fn draw_icon(painter: &egui::Painter, action: Action, rect: Rect, colour: Color32) {
+    let c = rect.center();
+    let r = rect.height() * 0.26;
+    let stroke = Stroke::new(1.8, colour);
+    match action {
+        Action::Prev | Action::Next => {
+            let dir = if action == Action::Prev { -1.0 } else { 1.0 };
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x + dir * r * 0.85, c.y),
+                    Pos2::new(c.x - dir * r * 0.6, c.y - r * 0.9),
+                    Pos2::new(c.x - dir * r * 0.6, c.y + r * 0.9),
+                ],
+                colour,
+                Stroke::NONE,
+            ));
+        }
+        Action::ZoomOut | Action::ZoomIn => {
+            let lens = c - Vec2::new(r * 0.15, r * 0.15);
+            painter.circle_stroke(lens, r * 0.75, stroke);
+            painter.line_segment(
+                [
+                    c + Vec2::new(r * 0.35, r * 0.35),
+                    c + Vec2::new(r * 1.0, r * 1.0),
+                ],
+                stroke,
+            );
+            let k = r * 0.38;
+            painter.line_segment([lens - Vec2::new(k, 0.0), lens + Vec2::new(k, 0.0)], stroke);
+            if action == Action::ZoomIn {
+                painter.line_segment([lens - Vec2::new(0.0, k), lens + Vec2::new(0.0, k)], stroke);
+            }
+        }
+        Action::ActualSize => {
+            painter.text(
+                c,
+                Align2::CENTER_CENTER,
+                "1:1",
+                FontId::proportional(rect.height() * 0.32),
+                colour,
+            );
+        }
+        Action::RotateCcw | Action::RotateCw => {
+            let dir = if action == Action::RotateCw {
+                1.0
+            } else {
+                -1.0
+            };
+            let mut pts = Vec::new();
+            let steps = 20;
+            for i in 0..=steps {
+                let a = std::f32::consts::PI * 0.2
+                    + std::f32::consts::PI * 1.4 * (i as f32 / steps as f32);
+                pts.push(Pos2::new(c.x + dir * r * a.cos(), c.y - r * a.sin()));
+            }
+            painter.add(egui::Shape::line(pts.clone(), stroke));
+            if let Some(tip) = pts.first().copied() {
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        Pos2::new(tip.x + dir * r * 0.1, tip.y + r * 0.55),
+                        Pos2::new(tip.x + dir * r * 0.55, tip.y - r * 0.15),
+                        Pos2::new(tip.x - dir * r * 0.4, tip.y - r * 0.2),
+                    ],
+                    colour,
+                    Stroke::NONE,
+                ));
+            }
+        }
+        Action::Delete => {
+            let body =
+                Rect::from_center_size(c + Vec2::new(0.0, r * 0.25), Vec2::new(r * 1.1, r * 1.3));
+            painter.rect_stroke(body, 1.5, stroke, StrokeKind::Middle);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - r * 0.85, c.y - r * 0.5),
+                    Pos2::new(c.x + r * 0.85, c.y - r * 0.5),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - r * 0.25, c.y - r * 0.85),
+                    Pos2::new(c.x + r * 0.25, c.y - r * 0.85),
+                ],
+                stroke,
+            );
+        }
+        Action::Fullscreen => {
+            let k = r * 0.9;
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = Pos2::new(c.x + sx * k, c.y + sy * k);
+                painter.line_segment([corner, corner - Vec2::new(sx * k * 0.55, 0.0)], stroke);
+                painter.line_segment([corner, corner - Vec2::new(0.0, sy * k * 0.55)], stroke);
+            }
+        }
+        Action::Settings => {
+            painter.circle_stroke(c, r * 0.45, stroke);
+            for i in 0..8 {
+                let a = std::f32::consts::TAU * (i as f32 / 8.0);
+                let (sin, cos) = a.sin_cos();
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x + cos * r * 0.62, c.y + sin * r * 0.62),
+                        Pos2::new(c.x + cos * r * 0.95, c.y + sin * r * 0.95),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        Action::Close => {
+            let k = r * 0.7;
+            painter.line_segment([c - Vec2::new(k, k), c + Vec2::new(k, k)], stroke);
+            painter.line_segment([c - Vec2::new(k, -k), c + Vec2::new(k, -k)], stroke);
+        }
+        Action::Separator => {
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, rect.top() + rect.height() * 0.28),
+                    Pos2::new(c.x, rect.bottom() - rect.height() * 0.28),
+                ],
+                Stroke::new(1.0, colour.gamma_multiply(0.35)),
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+/// Wheel movement in notches, whatever unit the system reports.
+fn wheel_notches(input: &egui::InputState) -> f32 {
+    let mut notches = 0.0;
+    for event in &input.raw.events {
+        if let egui::Event::MouseWheel { unit, delta, .. } = event {
+            notches += match unit {
+                egui::MouseWheelUnit::Line => delta.y,
+                egui::MouseWheelUnit::Point => delta.y / 50.0,
+                egui::MouseWheelUnit::Page => delta.y * 3.0,
+            };
+        }
+    }
+    notches
+}
+
+// ---------------------------------------------------------------------------
+
+impl eframe::App for Viewer {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.settings.transparent_background {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            [0.03, 0.03, 0.03, 1.0]
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        // Keep painting even when another window has the focus, or a check never gets
+        // its picture and the bar's fade would freeze.
+        ctx.request_repaint();
+        self.frames += 1;
+        self.pump_loader();
+
+        let now = ctx.input(|i| i.time);
+        let screen = ui.max_rect();
+        let view = screen.size();
+        let shooting = self.screenshot.is_some();
+
+        // The launcher is a different screen with its own input; nothing below applies
+        // to it, so it is drawn and the frame ends here.
+        if self.screen == Screen::Home {
+            self.draw_home(ui, &ctx);
+            return;
+        }
+
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        if let Some(p) = pointer {
+            if self
+                .last_pointer
+                .map(|q| (q - p).length() > 1.0)
+                .unwrap_or(true)
+            {
+                self.last_move_time = now;
+            }
+            self.last_pointer = Some(p);
+        }
+        if self.frames < 3 {
+            self.last_move_time = now;
+        }
+
+        let photo = self.current_photo();
+
+        // ---- keys and wheel ----------------------------------------------
+        if !shooting {
+            if let Some(photo) = photo.clone() {
+                let (left, right, escape, full, plus, minus, del, notches, ctrl) = ctx.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::ArrowLeft),
+                        i.key_pressed(egui::Key::ArrowRight),
+                        i.key_pressed(egui::Key::Escape),
+                        i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::F11),
+                        i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
+                        i.key_pressed(egui::Key::Minus),
+                        i.key_pressed(egui::Key::Delete),
+                        wheel_notches(i),
+                        i.modifiers.ctrl,
+                    )
+                });
+
+                if self.confirm_delete {
+                    if full {
+                        self.delete_current(now);
+                    } else if escape {
+                        self.confirm_delete = false;
+                    }
+                } else {
+                    if left {
+                        self.go(-1);
+                    }
+                    if right {
+                        self.go(1);
+                    }
+                    if escape {
+                        if self.show_settings {
+                            self.show_settings = false;
+                        } else if self.home_is_base {
+                            // Opened from the launcher, so Esc goes back to it rather
+                            // than throwing away the window the person came from.
+                            self.back_to_home(&ctx);
+                        } else {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    if full {
+                        self.toggle_fullscreen(&ctx);
+                    }
+                    if plus {
+                        self.zoom_by(1.0, &photo, view, None, now);
+                    }
+                    if minus {
+                        self.zoom_by(-1.0, &photo, view, None, now);
+                    }
+                    if del && !self.files.is_empty() {
+                        self.confirm_delete = true;
+                    }
+
+                    // One setting, two meanings, and Ctrl always means the other one
+                    // ("Zoom with mousewheel (hold Ctrl to navigate)").
+                    if notches.abs() > 0.0 {
+                        let zooming = self.settings.mouse_wheel_zoom != ctrl;
+                        if zooming {
+                            self.zoom_by(notches, &photo, view, pointer, now);
+                        } else {
+                            self.wheel_accum += notches;
+                            while self.wheel_accum >= 1.0 {
+                                self.wheel_accum -= 1.0;
+                                self.go(-1);
+                            }
+                            while self.wheel_accum <= -1.0 {
+                                self.wheel_accum += 1.0;
+                                self.go(1);
+                            }
+                        }
+                        self.last_move_time = now;
+                    }
+                }
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+
+        // ---- the dark sheet, the photo, the bar --------------------------
+        {
+            {
+                let painter = ui.painter().clone();
+                let backdrop = if self.settings.transparent_background {
+                    Color32::from_black_alpha(BACKDROP_ALPHA)
+                } else {
+                    Color32::from_rgb(8, 8, 8)
+                };
+                painter.rect_filled(screen, 0.0, backdrop);
+
+                let mut zoom_percent = 100.0_f32;
+
+                if let Some(photo) = photo.clone() {
+                    let target = self.target_scale(&photo, view);
+                    if let Some(anim) = &mut self.anim {
+                        anim.to = target;
+                        let t =
+                            ((now - anim.start) / anim.seconds.max(0.0001)).clamp(0.0, 1.0) as f32;
+                        let eased = 1.0 - (1.0 - t).powi(3); // settles, like the original's zoom
+                        self.shown_scale = anim.from + (anim.to - anim.from) * eased;
+                        if now - anim.start >= anim.seconds {
+                            self.shown_scale = anim.to;
+                            self.anim = None;
+                        }
+                    } else {
+                        self.shown_scale = target;
+                    }
+                    zoom_percent = self.shown_scale * 100.0; // data 0x735868
+
+                    let (rw, rh) = self.rotated_size(&photo);
+                    let drawn = Vec2::new(rw * self.shown_scale, rh * self.shown_scale);
+
+                    // Drag to move a photo that is bigger than the window.
+                    let drag = ui.interact(
+                        screen,
+                        egui::Id::unique("lumen-canvas"),
+                        Sense::click_and_drag(),
+                    );
+                    if drag.dragged() && !self.confirm_delete {
+                        self.pan += drag.drag_delta();
+                        self.last_move_time = now;
+                    }
+                    if drag.double_clicked() && !self.confirm_delete {
+                        self.toggle_actual_size(now);
+                    }
+                    let slack = Vec2::new(
+                        ((drawn.x - view.x) * 0.5).max(0.0),
+                        ((drawn.y - view.y) * 0.5).max(0.0),
+                    );
+                    self.pan = Vec2::new(
+                        self.pan.x.clamp(-slack.x, slack.x),
+                        self.pan.y.clamp(-slack.y, slack.y),
+                    );
+                    if drawn.x > view.x || drawn.y > view.y {
+                        ui.ctx().set_cursor_icon(if drag.dragged() {
+                            egui::CursorIcon::Grabbing
+                        } else {
+                            egui::CursorIcon::Grab
+                        });
+                    }
+
+                    // The texture is built for the size the photo is painted at; the photo
+                    // itself sits in the middle of the view (centre 0.5, data 0x6e34d8).
+                    let unrotated_width = if self.rotation.rem_euclid(2) == 1 {
+                        drawn.y
+                    } else {
+                        drawn.x
+                    };
+                    self.ensure_texture(ui.ctx(), &photo, unrotated_width);
+
+                    if let Some(prepared) = &self.prepared {
+                        let centre = screen.center() + self.pan;
+                        let half = drawn * 0.5;
+                        let corners = [
+                            Vec2::new(-half.x, -half.y),
+                            Vec2::new(half.x, -half.y),
+                            Vec2::new(half.x, half.y),
+                            Vec2::new(-half.x, half.y),
+                        ];
+                        let uvs = [
+                            Pos2::new(0.0, 0.0),
+                            Pos2::new(1.0, 0.0),
+                            Pos2::new(1.0, 1.0),
+                            Pos2::new(0.0, 1.0),
+                        ];
+                        // Quarter turns are drawn by turning the four corners, so the
+                        // pixels are never resampled a second time.
+                        let turn = self.rotation.rem_euclid(4) as usize;
+                        let mut mesh = egui::Mesh::with_texture(prepared.tex.id());
+                        for i in 0..4 {
+                            mesh.vertices.push(egui::epaint::Vertex {
+                                pos: centre + corners[i],
+                                uv: uvs[(i + 4 - turn) % 4],
+                                color: Color32::WHITE,
+                            });
+                        }
+                        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                        painter.add(egui::Shape::mesh(mesh));
+                    }
+                } else if let Some(path) = self.current_path() {
+                    let message = match self.errors.get(&path) {
+                        Some(why) => format!("No se pudo abrir esta foto\n{why}"),
+                        None => "Cargando…".to_string(),
+                    };
+                    painter.text(
+                        screen.center(),
+                        Align2::CENTER_CENTER,
+                        message,
+                        FontId::proportional(18.0),
+                        Color32::from_white_alpha(180),
+                    );
+                } else {
+                    painter.text(
+                        screen.center(),
+                        Align2::CENTER_CENTER,
+                        "Abre una foto desde el Explorador",
+                        FontId::proportional(20.0),
+                        Color32::from_white_alpha(170),
+                    );
+                }
+
+                // ---- the status line, like the original's status field ----
+                if let Some(path) = self.current_path() {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    painter.text(
+                        screen.left_top() + Vec2::new(26.0, 20.0),
+                        Align2::LEFT_TOP,
+                        format!("{name}   ({} de {})", self.index + 1, self.files.len()),
+                        FontId::proportional(14.0),
+                        Color32::from_white_alpha(150),
+                    );
+                }
+
+                // ---- the floating bar that hides itself ------------------
+                let near_bottom = pointer
+                    .map(|p| p.y > screen.bottom() - BAR_WAKE_ZONE)
+                    .unwrap_or(false);
+                let idle = now - self.last_move_time;
+                let awake = !self.settings.auto_hide_actionbar
+                    || shooting
+                    || self.confirm_delete
+                    || self.show_settings
+                    || near_bottom
+                    || idle < BAR_HIDE_DELAY; // data 0x735918
+                let fade = if awake {
+                    1.0
+                } else {
+                    1.0 - ((idle - BAR_HIDE_DELAY) / BAR_FADE).clamp(0.0, 1.0) // data 0x735c38
+                } as f32;
+
+                if fade > 0.01 {
+                    self.draw_bar(ui, screen, fade, zoom_percent, photo.clone(), view, now);
+                }
+
+                if self.show_settings {
+                    self.draw_settings(ui, screen);
+                }
+
+                if self.confirm_delete {
+                    self.draw_confirm(ui, screen, now);
+                }
+
+                if let Some((text, when)) = self.notice.clone() {
+                    if now - when < 2.5 {
+                        let alpha = (1.0 - (now - when) / 2.5).clamp(0.0, 1.0) as f32;
+                        painter.text(
+                            screen.center_bottom() - Vec2::new(0.0, BAR_HEIGHT + 64.0),
+                            Align2::CENTER_BOTTOM,
+                            text,
+                            FontId::proportional(15.0),
+                            Color32::WHITE.gamma_multiply(alpha),
+                        );
+                    } else {
+                        self.notice = None;
+                    }
+                }
+            }
+        }
+
+        // ---- the picture the checks ask for ------------------------------
+        if let Some(target) = self.screenshot.clone() {
+            if self.shot_done.load(Ordering::SeqCst) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if self.frames >= 120 && !self.shot_requested {
+                self.shot_requested = true;
+                let done = self.shot_done.clone();
+                ctx.request_screenshot(move |image| {
+                    if let Some(dir) = target.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let mut bytes = Vec::with_capacity(image.width() * image.height() * 4);
+                    for px in image.pixels() {
+                        let [r, g, b, a] = px.to_srgba_unmultiplied();
+                        bytes.extend_from_slice(&[r, g, b, a]);
+                    }
+                    if let Some(buffer) = image::RgbaImage::from_raw(
+                        image.width() as u32,
+                        image.height() as u32,
+                        bytes,
+                    ) {
+                        let _ = buffer.save(&target);
+                    }
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+        }
+    }
+}
+
+impl Viewer {
+    /// The launcher, and what it asks for.
+    fn draw_home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.show_settings {
+            let screen = ui.max_rect();
+            self.draw_settings(ui, screen);
+            return;
+        }
+        match self.home.draw(ui, ctx) {
+            Some(home::HomeAction::OpenPhoto(path)) => self.open_from_home(&path, ctx),
+            Some(home::HomeAction::ShowLoose(photo)) => self.show_loose(*photo, ctx),
+            Some(home::HomeAction::OpenSettings) => self.show_settings = true,
+            Some(home::HomeAction::Quit) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            None => {}
+        }
+    }
+
+    /// Hand a photo picked in the launcher to the viewer proper.
+    ///
+    /// Whether a window can be see-through is settled when it is created, so a photo
+    /// opened this way sits on an opaque window rather than over the desktop. The rest
+    /// of the feel — no frame, full screen, the bar — is applied here.
+    fn open_from_home(&mut self, path: &std::path::Path, ctx: &egui::Context) {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.files = loader::folder_list(&canonical);
+        self.index = self.files.iter().position(|p| p == &canonical).unwrap_or(0);
+        self.rotation = 0;
+        self.mode = Mode::Fit;
+        self.pan = Vec2::ZERO;
+        self.anim = None;
+        self.prepared = None;
+        self.prepared_for = None;
+        self.confirm_delete = false;
+        self.screen = Screen::Photo;
+        self.request_neighbours();
+
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+        if self.settings.fullscreen_startup {
+            self.fullscreen = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        }
+    }
+
+    /// Show pixels that have no file behind them, as a pasted screenshot does.
+    /// There is no folder to walk and nothing to send to the bin.
+    fn show_loose(&mut self, photo: Photo, ctx: &egui::Context) {
+        self.files.clear();
+        self.stand_in = Some(Arc::new(photo));
+        self.rotation = 0;
+        self.mode = Mode::Fit;
+        self.pan = Vec2::ZERO;
+        self.anim = None;
+        self.prepared = None;
+        self.prepared_for = None;
+        self.confirm_delete = false;
+        self.screen = Screen::Photo;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+    }
+
+    /// Back from a photo to the launcher it was opened from.
+    fn back_to_home(&mut self, ctx: &egui::Context) {
+        self.screen = Screen::Home;
+        self.files.clear();
+        self.prepared = None;
+        self.prepared_for = None;
+        self.show_settings = false;
+        self.fullscreen = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        screen: Rect,
+        fade: f32,
+        zoom_percent: f32,
+        photo: Option<Arc<Photo>>,
+        view: Vec2,
+        now: f64,
+    ) {
+        // Navigation, then zoom, then rotate, then delete / fullscreen / close — the same
+        // set of widgets the original wires up in 0x424c20, without its product buttons.
+        let actions = [
+            Action::Prev,
+            Action::Next,
+            Action::Separator,
+            Action::ZoomOut,
+            Action::ZoomIn,
+            Action::ActualSize,
+            Action::Separator,
+            Action::RotateCcw,
+            Action::RotateCw,
+            Action::Separator,
+            Action::Delete,
+            Action::Settings,
+            Action::Fullscreen,
+            Action::Close,
+        ];
+        let label_width = 58.0;
+        let width: f32 = actions.iter().map(|a| a.slot_width()).sum::<f32>() + label_width + 24.0;
+
+        let bar = Rect::from_center_size(
+            Pos2::new(screen.center().x, screen.bottom() - BAR_HEIGHT * 0.5 - 28.0),
+            Vec2::new(width, BAR_HEIGHT),
+        );
+        let painter = ui.painter().clone();
+        painter.rect_filled(
+            bar,
+            BAR_HEIGHT * 0.5,
+            Color32::from_black_alpha((BAR_ALPHA as f32 * fade) as u8),
+        );
+        painter.rect_stroke(
+            bar,
+            BAR_HEIGHT * 0.5,
+            Stroke::new(1.0, Color32::from_white_alpha((28.0 * fade) as u8)),
+            StrokeKind::Inside,
+        );
+
+        let ink = Color32::from_white_alpha((228.0 * fade) as u8);
+        let zoom_label = format!("{}%", zoom_percent.round() as i64);
+        let mut x = bar.left() + 12.0;
+
+        for (i, action) in actions.iter().copied().enumerate() {
+            let slot = Rect::from_min_size(
+                Pos2::new(x, bar.top()),
+                Vec2::new(action.slot_width(), BAR_HEIGHT),
+            );
+            x += action.slot_width();
+
+            if action == Action::Separator {
+                draw_icon(&painter, action, slot, ink);
+                continue;
+            }
+
+            let response = ui.interact(slot, egui::Id::unique(("lumen-bar", i)), Sense::click());
+            if response.hovered() {
+                painter.circle_filled(
+                    slot.center(),
+                    BAR_BUTTON * 0.45,
+                    Color32::from_white_alpha((36.0 * fade) as u8),
+                );
+            }
+            draw_icon(&painter, action, slot, ink);
+            if response.hovered() && fade > 0.9 {
+                painter.text(
+                    Pos2::new(slot.center().x, bar.top() - 10.0),
+                    Align2::CENTER_BOTTOM,
+                    action.tooltip(),
+                    FontId::proportional(12.0),
+                    Color32::from_white_alpha(205),
+                );
+            }
+            if response.clicked() {
+                self.last_move_time = now;
+                match action {
+                    Action::Prev => self.go(-1),
+                    Action::Next => self.go(1),
+                    Action::ZoomOut => {
+                        if let Some(p) = &photo {
+                            self.zoom_by(-1.0, p, view, None, now);
+                        }
+                    }
+                    Action::ZoomIn => {
+                        if let Some(p) = &photo {
+                            self.zoom_by(1.0, p, view, None, now);
+                        }
+                    }
+                    Action::ActualSize => self.toggle_actual_size(now),
+                    Action::RotateCcw => {
+                        self.rotation -= 1;
+                        self.pan = Vec2::ZERO;
+                    }
+                    Action::RotateCw => {
+                        self.rotation += 1;
+                        self.pan = Vec2::ZERO;
+                    }
+                    Action::Delete => {
+                        if !self.files.is_empty() {
+                            self.confirm_delete = true;
+                        }
+                    }
+                    Action::Settings => self.show_settings = !self.show_settings,
+                    Action::Fullscreen => self.toggle_fullscreen(ui.ctx()),
+                    Action::Close => {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Action::Separator => {}
+                }
+            }
+
+            // The zoom reading sits right after the two magnifiers, as in the original bar.
+            if action == Action::ZoomIn {
+                let slot = Rect::from_min_size(
+                    Pos2::new(x, bar.top()),
+                    Vec2::new(label_width, BAR_HEIGHT),
+                );
+                painter.text(
+                    slot.center(),
+                    Align2::CENTER_CENTER,
+                    &zoom_label,
+                    FontId::proportional(14.0),
+                    ink,
+                );
+                x += label_width;
+            }
+        }
+    }
+
+    /// The choices the original kept, in a small panel instead of a dialog box.
+    fn draw_settings(&mut self, ui: &mut egui::Ui, screen: Rect) {
+        let painter = ui.painter().clone();
+        let panel = Rect::from_center_size(screen.center(), Vec2::new(500.0, 250.0));
+        painter.rect_filled(panel, 10.0, Color32::from_rgb(26, 26, 28));
+        painter.rect_stroke(
+            panel,
+            10.0,
+            Stroke::new(1.0, Color32::from_white_alpha(44)),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            panel.center_top() + Vec2::new(0.0, 22.0),
+            Align2::CENTER_TOP,
+            "Ajustes",
+            FontId::proportional(18.0),
+            Color32::WHITE,
+        );
+
+        let rows: [(&str, bool, &str); 4] = [
+            (
+                "Zoom con la rueda (con Ctrl, pasa de foto)",
+                self.settings.mouse_wheel_zoom,
+                "wheel",
+            ),
+            (
+                "Ocultar sola la barra de acciones",
+                self.settings.auto_hide_actionbar,
+                "autohide",
+            ),
+            (
+                "Fondo translucido  (al reiniciar)",
+                self.settings.transparent_background,
+                "transparent",
+            ),
+            (
+                "Abrir en pantalla completa  (al reiniciar)",
+                self.settings.fullscreen_startup,
+                "startup",
+            ),
+        ];
+
+        let mut y = panel.top() + 62.0;
+        for (label, value, key) in rows {
+            let row = Rect::from_min_size(
+                Pos2::new(panel.left() + 22.0, y),
+                Vec2::new(panel.width() - 44.0, 34.0),
+            );
+            let response = ui.interact(row, egui::Id::unique(("lumen-set", key)), Sense::click());
+            if response.hovered() {
+                painter.rect_filled(row, 6.0, Color32::from_white_alpha(18));
+            }
+            let box_rect = Rect::from_center_size(
+                Pos2::new(row.left() + 14.0, row.center().y),
+                Vec2::splat(16.0),
+            );
+            painter.rect_stroke(
+                box_rect,
+                3.0,
+                Stroke::new(1.4, Color32::from_white_alpha(170)),
+                StrokeKind::Inside,
+            );
+            if value {
+                let tick = Stroke::new(2.0, Color32::WHITE);
+                let low = box_rect.center_bottom() + Vec2::new(-1.0, -4.0);
+                painter.line_segment([box_rect.left_center() + Vec2::new(3.0, 1.0), low], tick);
+                painter.line_segment([low, box_rect.right_top() + Vec2::new(-3.0, 4.0)], tick);
+            }
+            painter.text(
+                Pos2::new(row.left() + 34.0, row.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(14.0),
+                Color32::from_white_alpha(225),
+            );
+            if response.clicked() {
+                match key {
+                    "wheel" => self.settings.mouse_wheel_zoom = !self.settings.mouse_wheel_zoom,
+                    "autohide" => {
+                        self.settings.auto_hide_actionbar = !self.settings.auto_hide_actionbar;
+                    }
+                    "transparent" => {
+                        self.settings.transparent_background =
+                            !self.settings.transparent_background;
+                    }
+                    _ => self.settings.fullscreen_startup = !self.settings.fullscreen_startup,
+                }
+                self.settings.save();
+            }
+            y += 38.0;
+        }
+
+        let close = Rect::from_center_size(
+            panel.center_bottom() + Vec2::new(0.0, -26.0),
+            Vec2::new(130.0, 30.0),
+        );
+        let response = ui.interact(close, egui::Id::unique("lumen-set-close"), Sense::click());
+        painter.rect_filled(
+            close,
+            6.0,
+            Color32::from_white_alpha(if response.hovered() { 66 } else { 40 }),
+        );
+        painter.text(
+            close.center(),
+            Align2::CENTER_CENTER,
+            "Listo",
+            FontId::proportional(14.0),
+            Color32::WHITE,
+        );
+        if response.clicked() {
+            self.show_settings = false;
+        }
+    }
+
+    fn draw_confirm(&mut self, ui: &mut egui::Ui, screen: Rect, now: f64) {
+        let painter = ui.painter().clone();
+        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(120));
+        let box_rect = Rect::from_center_size(screen.center(), Vec2::new(420.0, 170.0));
+        painter.rect_filled(box_rect, 10.0, Color32::from_rgb(28, 28, 30));
+        painter.rect_stroke(
+            box_rect,
+            10.0,
+            Stroke::new(1.0, Color32::from_white_alpha(44)),
+            StrokeKind::Inside,
+        );
+        let name = self
+            .current_path()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "esta foto".to_string());
+        painter.text(
+            box_rect.center_top() + Vec2::new(0.0, 28.0),
+            Align2::CENTER_TOP,
+            "¿Enviar a la papelera?",
+            FontId::proportional(18.0),
+            Color32::WHITE,
+        );
+        painter.text(
+            box_rect.center_top() + Vec2::new(0.0, 58.0),
+            Align2::CENTER_TOP,
+            name,
+            FontId::proportional(13.0),
+            Color32::from_white_alpha(170),
+        );
+
+        let button_size = Vec2::new(130.0, 34.0);
+        for (dx, text, is_yes) in [(-72.0, "Sí, borrar", true), (72.0, "Cancelar", false)] {
+            let rect = Rect::from_center_size(
+                box_rect.center_bottom() + Vec2::new(dx, -34.0),
+                button_size,
+            );
+            let response = ui.interact(
+                rect,
+                egui::Id::unique(("lumen-confirm", is_yes)),
+                Sense::click(),
+            );
+            let shade = if response.hovered() { 66 } else { 40 };
+            painter.rect_filled(rect, 6.0, Color32::from_white_alpha(shade));
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(14.0),
+                Color32::WHITE,
+            );
+            if response.clicked() {
+                if is_yes {
+                    self.delete_current(now);
+                } else {
+                    self.confirm_delete = false;
+                }
+            }
+        }
+    }
+}
