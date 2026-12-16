@@ -10,6 +10,7 @@ mod clipboard;
 mod formats;
 mod home;
 mod loader;
+mod openwith;
 mod places;
 mod settings;
 mod shell;
@@ -215,6 +216,7 @@ fn main() -> eframe::Result {
                 args,
                 settings,
                 really_fullscreen,
+                fullscreen && !really_fullscreen,
                 starts_at_home,
             )))
         }),
@@ -271,6 +273,9 @@ struct Viewer {
     strip: strip::Strip,
     /// Whether the strip is shown at all. It appears with the bar and hides with it.
     show_strip: bool,
+    /// The "open with" menu: the programs found for the photo on screen, worked out
+    /// when the menu is opened rather than on every frame, and for this photo only.
+    open_with: Option<Vec<openwith::App>>,
     errors: HashMap<PathBuf, String>,
     preloader: Preloader,
     stand_in: Option<Arc<Photo>>,
@@ -285,6 +290,9 @@ struct Viewer {
     confirm_delete: bool,
     show_settings: bool,
     fullscreen: bool,
+    /// Started maximised over the work area, the way the original opens. Tracked so
+    /// that clicking beside the photo can put the window back.
+    maximised: bool,
     notice: Option<(String, f64)>,
     wheel_accum: f32,
     screenshot: Option<PathBuf>,
@@ -299,6 +307,7 @@ impl Viewer {
         args: Args,
         settings: Settings,
         fullscreen: bool,
+        maximised: bool,
         starts_at_home: bool,
     ) -> Self {
         let preloader = Preloader::new();
@@ -356,6 +365,7 @@ impl Viewer {
             index,
             strip: strip::Strip::new(),
             show_strip: settings.filmstrip,
+            open_with: None,
             cache: HashMap::new(),
             pending: HashSet::new(),
             errors: HashMap::new(),
@@ -372,6 +382,7 @@ impl Viewer {
             confirm_delete: false,
             show_settings: false,
             fullscreen,
+            maximised,
             notice: None,
             wheel_accum: 0.0,
             screenshot: args.screenshot,
@@ -557,6 +568,20 @@ impl Viewer {
 
     // --- actions ----------------------------------------------------------
 
+    /// Put the window back the way a window normally is: out of full screen, out of
+    /// maximised, with its frame again. Clicking the empty space beside the photo does
+    /// this, so a photo covering the screen is never a trap.
+    fn restore_window(&mut self, ctx: &egui::Context) {
+        if !self.fullscreen && !self.maximised {
+            return;
+        }
+        self.fullscreen = false;
+        self.maximised = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+    }
+
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         self.fullscreen = !self.fullscreen;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
@@ -604,6 +629,7 @@ enum Action {
     RotateCcw,
     RotateCw,
     Delete,
+    OpenWith,
     Settings,
     Fullscreen,
     Close,
@@ -621,6 +647,7 @@ impl Action {
             Action::RotateCcw => "Girar a la izquierda",
             Action::RotateCw => "Girar a la derecha",
             Action::Delete => "Enviar a la papelera  (Supr)",
+            Action::OpenWith => "Abrir con otro programa",
             Action::Fullscreen => "Pantalla completa  (F11)",
             Action::Settings => "Ajustes",
             Action::Close => "Cerrar  (Esc)",
@@ -722,6 +749,21 @@ fn draw_icon(painter: &egui::Painter, action: Action, rect: Rect, colour: Color3
                 ],
                 stroke,
             );
+        }
+        Action::OpenWith => {
+            // A window with one corner opened out: hand this photo to another program.
+            let k = r * 0.8;
+            let frame = Rect::from_center_size(c, Vec2::splat(k * 1.7));
+            painter.rect_stroke(
+                Rect::from_min_max(frame.min, frame.max - Vec2::splat(k * 0.5)),
+                2.0,
+                stroke,
+                StrokeKind::Inside,
+            );
+            let tip = frame.max;
+            painter.line_segment([Pos2::new(c.x + k * 0.05, c.y + k * 0.05), tip], stroke);
+            painter.line_segment([tip, tip - Vec2::new(k * 0.75, 0.0)], stroke);
+            painter.line_segment([tip, tip - Vec2::new(0.0, k * 0.75)], stroke);
         }
         Action::Fullscreen => {
             let k = r * 0.9;
@@ -1008,7 +1050,8 @@ impl eframe::App for Viewer {
                     );
                     // A panel over the photo takes the canvas with it: dragging behind
                     // the settings panel used to pan the photo nobody could see.
-                    let modal_open = self.confirm_delete || self.show_settings;
+                    let modal_open =
+                        self.confirm_delete || self.show_settings || self.open_with.is_some();
                     if drag.dragged() && !modal_open {
                         self.pan += drag.drag_delta();
                         self.last_move_time = now;
@@ -1016,21 +1059,35 @@ impl eframe::App for Viewer {
                     if drag.double_clicked() && !modal_open {
                         self.toggle_actual_size(now);
                     }
-                    // A click on the backdrop brings the bar back instead of doing
-                    // nothing, so reaching for a control that has hidden itself always
-                    // works whether or not the pointer happened to move first.
+                    // A click brings the bar back, so reaching for a control that has
+                    // hidden itself always works whether or not the pointer moved first.
+                    // A click on the empty space *beside* the photo also puts the window
+                    // back the way it was, which is the quick way out of a photo that
+                    // covers the screen.
                     if drag.clicked() && !modal_open {
                         self.last_move_time = now;
+                        let photo_rect = Rect::from_center_size(stage.center() + self.pan, drawn);
+                        let on_the_photo = drag
+                            .interact_pointer_pos()
+                            .map(|p| photo_rect.contains(p))
+                            .unwrap_or(true);
+                        if !on_the_photo {
+                            self.restore_window(&ctx);
+                        }
                     }
+                    // The photo can always be dragged, zoomed in or not: when it already
+                    // fits, it may still be moved by up to half the stage, so it never
+                    // goes so far that there is nothing left to grab.
+                    let free = view * 0.5;
                     let slack = Vec2::new(
-                        ((drawn.x - view.x) * 0.5).max(0.0),
-                        ((drawn.y - view.y) * 0.5).max(0.0),
+                        ((drawn.x - view.x) * 0.5).max(free.x),
+                        ((drawn.y - view.y) * 0.5).max(free.y),
                     );
                     self.pan = Vec2::new(
                         self.pan.x.clamp(-slack.x, slack.x),
                         self.pan.y.clamp(-slack.y, slack.y),
                     );
-                    if drawn.x > view.x || drawn.y > view.y {
+                    if true {
                         ui.ctx().set_cursor_icon(if drag.dragged() {
                             egui::CursorIcon::Grabbing
                         } else {
@@ -1123,6 +1180,7 @@ impl eframe::App for Viewer {
                     || shooting
                     || self.confirm_delete
                     || self.show_settings
+                    || self.open_with.is_some()
                     || near_bottom
                     || idle < BAR_HIDE_DELAY; // data 0x735918
                 let fade = if awake {
@@ -1130,6 +1188,47 @@ impl eframe::App for Viewer {
                 } else {
                     1.0 - ((idle - BAR_HIDE_DELAY) / BAR_FADE).clamp(0.0, 1.0) // data 0x735c38
                 } as f32;
+
+                // A way out in the corner where every window keeps one. It comes and
+                // goes with the bar, and like the bar it is only clickable once it is
+                // properly visible.
+                if fade > 0.01 {
+                    let size = 38.0;
+                    let corner = Rect::from_min_size(
+                        Pos2::new(screen.right() - size - 14.0, screen.top() + 14.0),
+                        Vec2::splat(size),
+                    );
+                    let hot = fade > 0.9
+                        && !self.confirm_delete
+                        && !self.show_settings
+                        && self.open_with.is_none();
+                    let response = hot.then(|| {
+                        ui.interact(
+                            corner,
+                            egui::Id::unique("lumen-corner-close"),
+                            Sense::click(),
+                        )
+                    });
+                    let hovered = response.as_ref().is_some_and(|r| r.hovered());
+                    painter.circle_filled(
+                        corner.center(),
+                        size * 0.5,
+                        if hovered {
+                            Color32::from_rgba_unmultiplied(190, 40, 40, (230.0 * fade) as u8)
+                        } else {
+                            Color32::from_black_alpha((110.0 * fade) as u8)
+                        },
+                    );
+                    draw_icon(
+                        &painter,
+                        Action::Close,
+                        corner,
+                        Color32::from_white_alpha((235.0 * fade) as u8),
+                    );
+                    if response.is_some_and(|r| r.clicked()) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
 
                 if fade > 0.01 {
                     // The strip sits directly on top of the band and comes and goes with
@@ -1164,6 +1263,10 @@ impl eframe::App for Viewer {
 
                 if self.show_settings {
                     self.draw_settings(ui, screen);
+                }
+
+                if self.open_with.is_some() {
+                    self.draw_open_with(ui, screen, now);
                 }
 
                 if self.confirm_delete {
@@ -1275,6 +1378,7 @@ impl Viewer {
         self.reset_view();
         self.show_settings = false;
         self.fullscreen = false;
+        self.maximised = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
     }
@@ -1304,6 +1408,7 @@ impl Viewer {
             Action::RotateCw,
             Action::Separator,
             Action::Delete,
+            Action::OpenWith,
             Action::Settings,
             Action::Fullscreen,
             Action::Close,
@@ -1409,6 +1514,7 @@ impl Viewer {
                             self.confirm_delete = true;
                         }
                     }
+                    Action::OpenWith => self.toggle_open_with(),
                     Action::Settings => self.show_settings = !self.show_settings,
                     Action::Fullscreen => self.toggle_fullscreen(ui.ctx()),
                     Action::Close => {
@@ -1437,6 +1543,140 @@ impl Viewer {
     }
 
     /// The choices the original kept, in a small panel instead of a dialog box.
+    /// Open or close the "open with" menu. The list is worked out here, once, because
+    /// it means reading the registry: not something to do on every frame.
+    fn toggle_open_with(&mut self) {
+        if self.open_with.is_some() {
+            self.open_with = None;
+            return;
+        }
+        let Some(path) = self.current_path() else {
+            self.open_with = None;
+            return;
+        };
+        self.open_with = Some(openwith::suggestions(&path));
+    }
+
+    /// The menu: the programs this computer has for this kind of file, and Windows'
+    /// own picker at the end for anything else.
+    fn draw_open_with(&mut self, ui: &mut egui::Ui, screen: Rect, now: f64) {
+        let Some(apps) = self.open_with.take() else {
+            return;
+        };
+        let Some(path) = self.current_path() else {
+            return;
+        };
+
+        let rows = apps.len() + 1;
+        let row_height = 36.0;
+        let panel = Rect::from_center_size(
+            screen.center(),
+            Vec2::new(460.0, 78.0 + rows as f32 * row_height),
+        );
+        let painter = ui.painter().clone();
+        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(120));
+        painter.rect_filled(panel, 10.0, Color32::from_rgb(26, 26, 28));
+        painter.rect_stroke(
+            panel,
+            10.0,
+            Stroke::new(1.0, Color32::from_white_alpha(44)),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            panel.center_top() + Vec2::new(0.0, 22.0),
+            Align2::CENTER_TOP,
+            "Abrir con",
+            FontId::proportional(18.0),
+            Color32::WHITE,
+        );
+
+        // One row of the menu. A plain function rather than a closure, so it does not
+        // hold a borrow on `y` for the whole block.
+        #[allow(clippy::too_many_arguments)]
+        fn row_at(
+            ui: &mut egui::Ui,
+            painter: &egui::Painter,
+            panel: Rect,
+            y: &mut f32,
+            height: f32,
+            label: &str,
+            key: usize,
+            dim: bool,
+        ) -> bool {
+            let row = Rect::from_min_size(
+                Pos2::new(panel.left() + 18.0, *y),
+                Vec2::new(panel.width() - 36.0, height),
+            );
+            *y += height;
+            let response = ui.interact(row, egui::Id::unique(("lumen-open", key)), Sense::click());
+            if response.hovered() {
+                painter.rect_filled(row, 6.0, Color32::from_white_alpha(20));
+            }
+            painter.text(
+                Pos2::new(row.left() + 14.0, row.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(14.0),
+                if dim {
+                    Color32::from_white_alpha(150)
+                } else {
+                    Color32::from_white_alpha(225)
+                },
+            );
+            response.clicked()
+        }
+
+        let mut keep_open = true;
+        let mut y = panel.top() + 58.0;
+
+        if apps.is_empty() {
+            painter.text(
+                Pos2::new(panel.left() + 32.0, y + row_height * 0.5),
+                Align2::LEFT_CENTER,
+                "Windows no tiene otro programa anotado para este tipo.",
+                FontId::proportional(13.0),
+                Color32::from_white_alpha(140),
+            );
+            y += row_height;
+        }
+
+        for (i, app) in apps.iter().enumerate() {
+            if row_at(ui, &painter, panel, &mut y, row_height, &app.name, i, false) {
+                match openwith::open_with(app, &path) {
+                    Ok(()) => keep_open = false,
+                    Err(why) => {
+                        self.notice = Some((why, now));
+                        keep_open = false;
+                    }
+                }
+            }
+        }
+
+        if row_at(
+            ui,
+            &painter,
+            panel,
+            &mut y,
+            row_height,
+            "Elegir otro programa…",
+            usize::MAX,
+            true,
+        ) {
+            if let Err(why) = openwith::choose_other(&path) {
+                self.notice = Some((why, now));
+            }
+            keep_open = false;
+        }
+
+        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+            keep_open = false;
+        }
+
+        if keep_open {
+            self.open_with = Some(apps);
+        }
+    }
+
     fn draw_settings(&mut self, ui: &mut egui::Ui, screen: Rect) {
         let painter = ui.painter().clone();
         let panel = Rect::from_center_size(screen.center(), Vec2::new(500.0, 250.0));

@@ -27,6 +27,27 @@ y anotados en [`MECHANICS.md`](MECHANICS.md) con la dirección exacta de donde s
 * Pinta por GPU (quad con textura) y reduce con un filtro de calidad en el procesador, así
   que una foto de 24 MP se ve limpia y se mueve con fluidez.
 
+## Abrir con otro programa
+
+El botón de la barra ofrece los programas que **este** equipo tiene para ese tipo de
+archivo. Nada está codificado: la lista se lee del registro de Windows en el momento de
+abrir el menú, de los mismos sitios que mira el Explorador —
+`HKCU\…\Explorer\FileExts\<ext>\OpenWithList` (lo que tú ya has usado, en su orden) y los
+`OpenWithProgids` del tipo—, y cada candidato se resuelve a un ejecutable real por
+`HKCR\Applications\<exe>\shell\open\command` y por `App Paths`.
+
+En un equipo sin Photoshop, Photoshop no aparece. La última fila, *Elegir otro programa…*,
+abre el diálogo «Abrir con» propio de Windows, que siempre acierta y nunca hay que mantener.
+
+## Carrusel de la carpeta
+
+Sobre la barra, una tira con las fotos de la carpeta, la actual marcada, y clic para saltar
+a cualquiera. Se descodifica solo lo que está a la vista y se apaga con `filmstrip` en los
+ajustes.
+
+**El visor original no tiene esto.** La tira de miniaturas que mucha gente recuerda era del
+organizador, no del visor. Es un agregado.
+
 ## Dos formas de abrirlo
 
 **Con una foto** — doble clic en el Explorador, o arrastrada sobre el ejecutable: se abre el
@@ -71,6 +92,9 @@ Tres advertencias que conviene saber de antemano:
 * Un **.ai** solo se puede mostrar si Illustrator lo guardó con *Crear archivo PDF
   compatible* — los `.ai` son PDF por dentro. Hace falta `pdfium.dll` junto al ejecutable
   (o instalada en el sistema); sin ella los `.ai` avisan y el resto sigue funcionando.
+  La que se usa aquí es la compilación `win-x64` de
+  [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) (chromium/8206),
+  copiada junto al ejecutable; su licencia queda en `pdfium-LICENSE.txt`.
 * **HEIC** necesita la *Extensión de imagen HEVC* de la Microsoft Store, y AVIF en Windows 10
   la *Extensión de imagen AV1*. Son códecs del sistema, no del visor.
 
@@ -144,8 +168,10 @@ aplicación* en el Explorador.
 | Supr | enviar a la papelera, con confirmación (Enter confirma, Esc cancela) |
 | Rueda | zoom o pasar de foto, según el ajuste; **Ctrl** hace lo contrario |
 | Doble clic | alternar tamaño real / ajustar a la ventana |
+| Clic en el gris | fuera de la foto: devuelve la ventana a su estado normal |
+| X arriba a la derecha | cerrar |
 | Engranaje | abrir los ajustes (Esc los cierra) |
-| Arrastrar | mover la foto cuando está más grande que la ventana |
+| Arrastrar | mover la foto, esté ampliada o no |
 
 ## Ajustes
 
