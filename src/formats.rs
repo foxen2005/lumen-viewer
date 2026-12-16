@@ -35,6 +35,62 @@ pub const RAW: [&str; 14] = [
     "iiq", // Phase One
 ];
 
+/// A small version of one of these files, when the file already holds one, for drawing
+/// at thumbnail size. `None` means there is no shortcut and the whole thing must be read.
+///
+/// A raw file keeps a thumbnail as well as the full-size preview the viewer proper uses,
+/// and a Photoshop document keeps one in its image resources — taking either is orders of
+/// magnitude cheaper than the real decode. Illustrator has no such shortcut: its preview
+/// has to be rendered.
+pub fn small_preview(path: &Path, max_side: u32) -> Option<DynamicImage> {
+    match family_of(path)? {
+        Family::Raw => {
+            use rawler::decoders::RawDecodeParams;
+            use rawler::rawsource::RawSource;
+            let source = RawSource::new(path).ok()?;
+            let decoder = rawler::get_decoder(&source).ok()?;
+            let params = RawDecodeParams::default();
+            let img = decoder.thumbnail_image(&source, &params).ok()??;
+            (img.width().max(img.height()) >= max_side).then(|| {
+                crate::loader::apply_orientation(img, crate::loader::exif_orientation(path))
+            })
+        }
+        Family::Psd => {
+            // Only the head of the file: the preview lives in the image resources, which
+            // sit right after the header, long before the layers and the composite.
+            // Reading the whole document to find it made this slower than the real
+            // decode on a 20 MB file, which is the opposite of the point.
+            let bytes = read_head_through_resources(path)?;
+            let img = embedded_thumbnail(&bytes)?;
+            (img.width().max(img.height()) >= max_side).then_some(img)
+        }
+        Family::Illustrator => None,
+    }
+}
+
+/// Which family an extension belongs to, for the shortcut above. The decoder table in
+/// `loader` is what decides how a file is actually read.
+#[derive(Clone, Copy)]
+enum Family {
+    Psd,
+    Illustrator,
+    Raw,
+}
+
+fn family_of(path: &Path) -> Option<Family> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let ext = ext.as_str();
+    if PSD.contains(&ext) {
+        Some(Family::Psd)
+    } else if ILLUSTRATOR.contains(&ext) {
+        Some(Family::Illustrator)
+    } else if RAW.contains(&ext) {
+        Some(Family::Raw)
+    } else {
+        None
+    }
+}
+
 // Each of the three below is one row of `loader::DECODERS`, which is what decides when
 // it is called and whether its result still needs the EXIF rotation.
 
@@ -98,6 +154,46 @@ pub fn psd_composite(path: &Path) -> Result<DynamicImage, String> {
 /// The file's layout, in order: a 26-byte header, then colour mode data and then the
 /// image resources, each section preceded by its length. Each resource is `8BIM`, a
 /// two-byte id, a Pascal-style name padded to an even length, and its data, also padded.
+/// Just enough of a Photoshop file to hold its image resources: the 26-byte header, the
+/// colour mode block and the resources themselves, each preceded by its length. For a
+/// 20 MB document that is a few tens of kilobytes instead of all of it.
+fn read_head_through_resources(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    /// A sanity bound. Real resource blocks are tiny; anything claiming more than this
+    /// is either not a Photoshop file or not worth reading for a thumbnail.
+    const RESOURCES_LIMIT: usize = 32 * 1024 * 1024;
+
+    let mut file = std::fs::File::open(path).ok()?;
+
+    let mut header = [0u8; 30]; // 26-byte header plus the colour mode length
+    file.read_exact(&mut header).ok()?;
+    if &header[0..4] != b"8BPS" {
+        return None;
+    }
+    let colour_mode_length = u32::from_be_bytes(header[26..30].try_into().ok()?) as usize;
+
+    let mut skipped = vec![0u8; colour_mode_length];
+    file.read_exact(&mut skipped).ok()?;
+
+    let mut resources_length = [0u8; 4];
+    file.read_exact(&mut resources_length).ok()?;
+    let resources_length = u32::from_be_bytes(resources_length) as usize;
+    if resources_length > RESOURCES_LIMIT {
+        return None;
+    }
+    let mut resources = vec![0u8; resources_length];
+    file.read_exact(&mut resources).ok()?;
+
+    // Rebuilt in the layout `embedded_thumbnail` walks, so it needs no second version.
+    let mut head = Vec::with_capacity(30 + colour_mode_length + 4 + resources_length);
+    head.extend_from_slice(&header);
+    head.extend_from_slice(&skipped);
+    head.extend_from_slice(&(resources_length as u32).to_be_bytes());
+    head.extend_from_slice(&resources);
+    Some(head)
+}
+
 fn embedded_thumbnail(bytes: &[u8]) -> Option<DynamicImage> {
     fn u32_at(bytes: &[u8], at: usize) -> Option<usize> {
         let four: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;

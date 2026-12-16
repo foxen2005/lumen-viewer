@@ -1927,3 +1927,53 @@ impl Viewer {
         }
     }
 }
+
+#[cfg(test)]
+mod preview_bench {
+    //! Not a test of correctness: a stopwatch, run by hand, to check that the small
+    //! route the strip uses really is cheaper than reading the whole file.
+    //!
+    //!     cargo test --release -- --ignored --nocapture preview
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "measures a folder given in LUMEN_BENCH_DIR; run by hand"]
+    fn preview_is_cheaper_than_full_decode() {
+        let Ok(dir) = std::env::var("LUMEN_BENCH_DIR") else {
+            eprintln!("set LUMEN_BENCH_DIR to a folder of photos");
+            return;
+        };
+        let files = crate::loader::photos_in(std::path::Path::new(&dir));
+        let sample: Vec<_> = files.iter().take(12).collect();
+        println!("{} archivos, midiendo {}", files.len(), sample.len());
+
+        let mut full_total = 0u128;
+        let mut small_total = 0u128;
+        for path in &sample {
+            // Both routes are timed with the file already in the operating system's
+            // cache. Otherwise whichever runs first pays for the disk and the other
+            // looks good for no reason — the first version of this measurement said the
+            // reduced route was three times faster, and all of it was that.
+            let _ = std::fs::read(path);
+
+            let b = Instant::now();
+            let small = crate::loader::load_preview(path, 128).is_ok();
+            let small_ms = b.elapsed().as_millis();
+
+            let a = Instant::now();
+            let full = crate::loader::load(path).is_ok();
+            let full_ms = a.elapsed().as_millis();
+
+            full_total += full_ms;
+            small_total += small_ms;
+            println!(
+                "  {:>7} ms  ->{:>5} ms   {}{}",
+                full_ms,
+                small_ms,
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                if full && small { "" } else { "   (fallo)" }
+            );
+        }
+        println!("total: {full_total} ms completo, {small_total} ms reducido");
+    }
+}

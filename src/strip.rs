@@ -12,7 +12,8 @@ use egui::{Color32, Rect, Stroke, StrokeKind, Vec2};
 use image::RgbaImage;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// Height of the strip, and the longest side of the pictures in it.
 pub const STRIP_HEIGHT: f32 = 64.0;
@@ -22,6 +23,86 @@ const GAP: f32 = 4.0;
 const THUMB: u32 = 128;
 /// Most pictures kept at once. The strip only ever shows a couple of dozen.
 const MAX_KEPT: usize = 160;
+/// Longest the queue of work is allowed to get. Scrolling fast through a big folder
+/// asks for far more than anyone will look at; past this the oldest requests are
+/// dropped, because they are the ones that have already scrolled away.
+const MAX_QUEUED: usize = 64;
+/// Most decoders at once. Decoding is the slow part and it parallelises cleanly, but
+/// the strip is not the point of the program, so it does not take the whole machine.
+const MAX_WORKERS: usize = 4;
+
+/// Work waiting to be done, newest first.
+///
+/// The old version was a plain channel: first in, first out, with no way to take
+/// anything back. Scrolling through a folder filled it with requests for pictures that
+/// had already gone off screen, and the ones being looked at waited behind them — which
+/// is exactly the "sometimes it takes forever" of it. A stack serves what is on screen
+/// now, and a generation number lets a folder change throw the rest away.
+struct Queue {
+    inner: Mutex<Pending>,
+    ready: Condvar,
+}
+
+struct Pending {
+    jobs: Vec<(u64, PathBuf)>,
+    generation: u64,
+    stop: bool,
+}
+
+impl Queue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(Pending {
+                jobs: Vec::new(),
+                generation: 0,
+                stop: false,
+            }),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn push(&self, generation: u64, path: PathBuf) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        if inner.jobs.len() >= MAX_QUEUED {
+            // Drop the oldest, not the newest: the newest is what is on screen.
+            let drop_up_to = inner.jobs.len() - MAX_QUEUED / 2;
+            inner.jobs.drain(..drop_up_to);
+        }
+        inner.jobs.push((generation, path));
+        self.ready.notify_one();
+    }
+
+    /// Throw away everything still waiting and move to a new generation, so results
+    /// already in flight are recognised as stale when they arrive.
+    fn abandon(&self) -> u64 {
+        let Ok(mut inner) = self.inner.lock() else {
+            return 0;
+        };
+        inner.jobs.clear();
+        inner.generation += 1;
+        inner.generation
+    }
+
+    /// The next thing worth doing, or `None` once the queue is shutting down.
+    fn take(&self) -> Option<(u64, PathBuf)> {
+        let mut inner = self.inner.lock().ok()?;
+        loop {
+            if inner.stop {
+                return None;
+            }
+            // Newest first, and anything from a folder nobody is looking at any more is
+            // dropped here rather than decoded and thrown away afterwards.
+            while let Some(job) = inner.jobs.pop() {
+                if job.0 == inner.generation {
+                    return Some(job);
+                }
+            }
+            inner = self.ready.wait(inner).ok()?;
+        }
+    }
+}
 
 enum Slide {
     Pending,
@@ -31,8 +112,9 @@ enum Slide {
 
 pub struct Strip {
     slides: HashMap<PathBuf, Slide>,
-    requests: Sender<PathBuf>,
-    results: Receiver<(PathBuf, Option<RgbaImage>)>,
+    queue: Arc<Queue>,
+    generation: u64,
+    results: Receiver<(u64, PathBuf, Option<RgbaImage>)>,
     /// How far along the strip is scrolled, in pixels.
     offset: f32,
     /// True while `offset` is still easing towards where it should be.
@@ -41,28 +123,43 @@ pub struct Strip {
 
 impl Strip {
     pub fn new() -> Self {
-        let (req_tx, req_rx) = channel::<PathBuf>();
-        let (res_tx, res_rx) = channel::<(PathBuf, Option<RgbaImage>)>();
-        std::thread::spawn(move || {
-            while let Ok(path) = req_rx.recv() {
-                let small = loader::load(&path).ok().map(|photo| shrink(&photo));
-                if res_tx.send((path, small)).is_err() {
-                    break;
+        let (res_tx, res_rx) = channel::<(u64, PathBuf, Option<RgbaImage>)>();
+        let queue = Queue::new();
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1).clamp(1, MAX_WORKERS))
+            .unwrap_or(2);
+        for _ in 0..workers {
+            let queue = queue.clone();
+            let results = res_tx.clone();
+            std::thread::spawn(move || {
+                while let Some((generation, path)) = queue.take() {
+                    // The small route: most files already hold a picture this size.
+                    let small = loader::load_preview(&path, THUMB)
+                        .ok()
+                        .map(|photo| shrink(&photo));
+                    if results.send((generation, path, small)).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
+            });
+        }
+
         Self {
             slides: HashMap::new(),
-            requests: req_tx,
+            queue,
+            generation: 0,
             results: res_rx,
             offset: 0.0,
             sliding: false,
         }
     }
 
-    /// Forget everything: a different folder, or one whose contents changed.
+    /// Forget everything: a different folder, or one whose contents changed. Work still
+    /// queued for the old folder is dropped rather than decoded for nobody.
     pub fn clear(&mut self) {
         self.slides.clear();
+        self.generation = self.queue.abandon();
         self.offset = 0.0;
         self.sliding = false;
     }
@@ -76,7 +173,10 @@ impl Strip {
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
-        while let Ok((path, small)) = self.results.try_recv() {
+        while let Ok((generation, path, small)) = self.results.try_recv() {
+            if generation != self.generation {
+                continue; // Another folder's work, finished too late to matter.
+            }
             let slide = match small {
                 Some(rgba) => {
                     let size = [rgba.width() as usize, rgba.height() as usize];
@@ -106,7 +206,7 @@ impl Strip {
             return;
         }
         self.slides.insert(path.to_path_buf(), Slide::Pending);
-        let _ = self.requests.send(path.to_path_buf());
+        self.queue.push(self.generation, path.to_path_buf());
     }
 
     /// Draw the strip and say which photo was clicked, if any.

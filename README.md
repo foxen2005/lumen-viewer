@@ -45,6 +45,33 @@ Sobre la barra, una tira con las fotos de la carpeta, la actual marcada, y clic 
 a cualquiera. Se descodifica solo lo que está a la vista y se apaga con `filmstrip` en los
 ajustes.
 
+Cómo se cargan, que es lo que decide si la tira se siente rápida o no:
+
+* **La cola es una pila, no una fila.** Lo último que pediste —lo que estás mirando— se
+  atiende primero. Antes era una cola corriente: al desplazarte rápido se llenaba de
+  peticiones de fotos que ya habían salido de la pantalla, y lo que tenías delante esperaba
+  detrás de ellas. Pasado un tope se descartan las más viejas, que son justamente las que
+  ya no se ven, y al cambiar de carpeta se tira lo que quedara pendiente.
+* **Varios descodificadores** (hasta 4, dejando un núcleo libre) en vez de uno.
+* **No se lee el archivo entero para dibujar 56 píxeles.** Casi todo trae ya una versión
+  pequeña de sí mismo y se usa esa: la miniatura EXIF de las fotos de cámara y de móvil,
+  la miniatura propia de los RAW, y la vista previa que los PSD guardan en sus *image
+  resources* (de los que solo se lee la cabecera, no el documento).
+
+Medido en una carpeta real, con el archivo ya en caché del sistema para que la comparación
+sea de descodificación contra descodificación y no de disco:
+
+| Archivo | Leyendo todo | Ruta reducida |
+|---|---|---|
+| Foto de móvil con EXIF | 109 ms | **1 ms** |
+| RAW `.CR2` de Canon | 165 ms | **21 ms** |
+| PSD de 20 MB | 197 ms | **0 ms** |
+| PNG sin miniatura | 30 ms | 30 ms |
+
+En archivos que no traen miniatura no hay ganancia, y tampoco pérdida: solo se busca en los
+formatos que pueden tenerla. La medición está en `src/main.rs` y se repite con
+`LUMEN_BENCH_DIR=<carpeta> cargo test --release -- --ignored --nocapture preview`.
+
 **El visor original no tiene esto.** La tira de miniaturas que mucha gente recuerda era del
 organizador, no del visor. Es un agregado.
 

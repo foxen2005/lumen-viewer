@@ -170,6 +170,62 @@ pub fn load(path: &Path) -> Result<Photo, String> {
     Ok(Photo::from_dynamic(img))
 }
 
+/// Read a file *small*, for the strip of pictures, without paying for the whole thing.
+///
+/// Decoding a 24 MP photograph to draw it 56 pixels wide is most of why the strip used
+/// to crawl. Almost every file already carries a small version of itself, so that is
+/// taken when it is there and big enough:
+///
+/// * a photograph from a camera or a phone keeps a thumbnail inside its EXIF block,
+///   usually 160 px — already the right size, and it costs a few hundred microseconds;
+/// * a raw file has a thumbnail of its own, far smaller than the full-size preview the
+///   viewer proper uses;
+/// * a Photoshop document has the preview written into its image resources.
+///
+/// Only when none of those is there does this fall back to reading the whole file.
+pub fn load_preview(path: &Path, max_side: u32) -> Result<Photo, String> {
+    if let Some(small) = exif_thumbnail(path, max_side) {
+        return Ok(Photo::from_dynamic(small));
+    }
+    if let Some(small) = crate::formats::small_preview(path, max_side) {
+        return Ok(Photo::from_dynamic(small));
+    }
+    load(path)
+}
+
+/// The thumbnail a camera stored in the file's EXIF block, if it is there and no smaller
+/// than what is being asked for. Its offset is counted from the start of the TIFF block,
+/// which is exactly what `Exif::buf` hands back.
+fn exif_thumbnail(path: &Path, max_side: u32) -> Option<DynamicImage> {
+    // Only these ever carry one. Opening a PNG to look for an EXIF thumbnail is pure
+    // loss — measured at about 5 % on a folder of them — so it is not attempted.
+    const CARRIES_EXIF: [&str; 4] = ["jpg", "jpeg", "tif", "tiff"];
+    let ext = extension_of(path)?;
+    if !CARRIES_EXIF.contains(&ext.as_str()) && !crate::formats::RAW.contains(&ext.as_str()) {
+        return None;
+    }
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
+
+    let offset = exif
+        .get_field(exif::Tag::JPEGInterchangeFormat, exif::In::THUMBNAIL)?
+        .value
+        .get_uint(0)? as usize;
+    let length = exif
+        .get_field(exif::Tag::JPEGInterchangeFormatLength, exif::In::THUMBNAIL)?
+        .value
+        .get_uint(0)? as usize;
+
+    let bytes = exif.buf().get(offset..offset.checked_add(length)?)?;
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?;
+    if img.width().max(img.height()) < max_side {
+        return None; // Too coarse to draw at the size wanted; read the file properly.
+    }
+    Some(apply_orientation(img, exif_orientation(path)))
+}
+
 /// The fallback: ordinary photographs, JPEG through TIFF.
 fn decode_with_image_crate(path: &Path) -> Result<DynamicImage, String> {
     let reader = image::ImageReader::open(path)
