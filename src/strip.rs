@@ -35,6 +35,8 @@ pub struct Strip {
     results: Receiver<(PathBuf, Option<RgbaImage>)>,
     /// How far along the strip is scrolled, in pixels.
     offset: f32,
+    /// True while `offset` is still easing towards where it should be.
+    sliding: bool,
 }
 
 impl Strip {
@@ -54,6 +56,7 @@ impl Strip {
             requests: req_tx,
             results: res_rx,
             offset: 0.0,
+            sliding: false,
         }
     }
 
@@ -61,10 +64,15 @@ impl Strip {
     pub fn clear(&mut self) {
         self.slides.clear();
         self.offset = 0.0;
+        self.sliding = false;
     }
 
+    /// Whether the strip still has work that needs another frame: a thumbnail on its
+    /// way, or the slide to the photo that is open. Without the second, stepping through
+    /// a folder with the arrow keys left the strip stopped part-way whenever the bar was
+    /// not already asking for frames of its own.
     pub fn waiting(&self) -> bool {
-        self.slides.values().any(|s| matches!(s, Slide::Pending))
+        self.slides.values().any(|s| matches!(s, Slide::Pending)) || self.sliding
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
@@ -83,8 +91,12 @@ impl Strip {
             };
             self.slides.insert(path, slide);
         }
+        // Over the cap, give back the pictures already decoded and keep the ones still
+        // in flight: clearing the lot threw away the `Pending` markers too, so every
+        // visible thumbnail was queued and decoded a second time.
         if self.slides.len() > MAX_KEPT {
-            self.slides.clear();
+            self.slides
+                .retain(|_, slide| matches!(slide, Slide::Pending));
         }
     }
 
@@ -127,7 +139,8 @@ impl Strip {
         let target = wanted.clamp(0.0, widest);
         // Ease towards it so a key press does not snap the whole strip across.
         self.offset += (target - self.offset) * 0.25;
-        if (target - self.offset).abs() < 0.5 {
+        self.sliding = (target - self.offset).abs() >= 0.5;
+        if !self.sliding {
             self.offset = target;
         }
 

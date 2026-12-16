@@ -16,6 +16,10 @@
 //! "Open with" dialog, which is always right and never needs maintaining.
 
 use std::path::PathBuf;
+// Only the stubs below name `Path`; on Windows the real functions live in
+// `windows_impl` and import it themselves.
+#[cfg(not(windows))]
+use std::path::Path;
 
 /// A program that can be handed the photo.
 pub struct App {
@@ -84,12 +88,15 @@ mod windows_impl {
         found
     }
 
-    /// Executable names Windows associates with this kind of file, in the order it
-    /// would offer them.
+    /// Executable names Windows associates with this kind of file.
+    ///
+    /// The `OpenWithList` slots are named `a`, `b`, `c`… and read in that order, which
+    /// is the order they were registered in, not most-recently-used. The real recency
+    /// order lives in that key's `MRUList` value; it is not read, so do not promise it.
     fn candidate_executables(ext: &str) -> Vec<String> {
         let mut names = Vec::new();
 
-        // What this person has used before, in Explorer's own order (a, b, c…).
+        // What this person has used before, by registration order (a, b, c…).
         let used = format!(
             r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\OpenWithList"
         );
@@ -198,8 +205,13 @@ mod windows_impl {
         if let Some(rest) = command.strip_prefix('"') {
             return rest.split('"').next().map(|s| s.to_string());
         }
-        // Unquoted: everything up to the first switch or the end.
-        let cut = command.find(" /").or_else(|| command.find(" -"));
+        // Unquoted: everything up to the first switch or placeholder. `%1` is the
+        // common one — `C:\Windows\System32\foo.exe %1` — and leaving it in made the
+        // path fail `is_file()`, so the program silently vanished from the menu.
+        let cut = [" %", " /", " -"]
+            .iter()
+            .filter_map(|marker| command.find(marker))
+            .min();
         Some(match cut {
             Some(at) => command[..at].to_string(),
             None => command.to_string(),

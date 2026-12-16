@@ -504,15 +504,17 @@ impl Viewer {
         });
     }
 
-    fn zoom_by(&mut self, notches: f32, photo: &Photo, view: Vec2, at: Option<Pos2>, now: f64) {
-        let from = self.target_scale(photo, view);
+    fn zoom_by(&mut self, notches: f32, photo: &Photo, stage: Rect, at: Option<Pos2>, now: f64) {
+        let from = self.target_scale(photo, stage.size());
         let to = (from * ZOOM_STEP.powf(notches)).clamp(ZOOM_MIN, ZOOM_MAX);
         if (to - from).abs() < f32::EPSILON {
             return;
         }
         // Keep the spot under the pointer still while the picture grows around it.
+        // This has to be where the photo actually is: the stage is inset from the
+        // window, so measuring from the window's centre drifted a few pixels a notch.
         if let Some(p) = at {
-            let centre = Pos2::new(view.x * 0.5, view.y * 0.5) + self.pan;
+            let centre = stage.center() + self.pan;
             let offset = p - centre;
             self.pan -= offset * (to / from - 1.0);
         }
@@ -596,6 +598,29 @@ impl Viewer {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
+    /// Whether a point falls on the viewer's own controls — the action band, the strip
+    /// of pictures above it, or the close button in the corner — rather than on the
+    /// backdrop. Used to tell a click on "the grey" from a click on something.
+    ///
+    /// The whole bottom strip counts whether or not the bar happens to be visible: a
+    /// click there is someone reaching for a control, and it should bring the bar back
+    /// rather than resize the window.
+    fn chrome_covers(&self, screen: Rect, at: Pos2) -> bool {
+        let mut top = screen.bottom() - BAR_BOTTOM_GAP - BAR_HEIGHT;
+        if self.show_strip && self.files.len() > 1 {
+            top -= strip::STRIP_HEIGHT;
+        }
+        if at.y >= top {
+            return true;
+        }
+        let size = 38.0;
+        let corner = Rect::from_min_size(
+            Pos2::new(screen.right() - size - 14.0, screen.top() + 14.0),
+            Vec2::splat(size),
+        );
+        corner.contains(at)
     }
 
     /// One rule for the window's frame, checked every frame instead of being set by
@@ -984,7 +1009,15 @@ impl eframe::App for Viewer {
                     )
                 });
 
-            if self.confirm_delete {
+            if self.open_with.is_some() {
+                // The menu takes the keyboard while it is up. Without this, Esc closed
+                // the whole program instead of the menu, and the arrow keys moved to
+                // another photo while the rows still listed programs looked up for the
+                // one before it — clicking one then handed over the wrong file.
+                if escape {
+                    self.open_with = None;
+                }
+            } else if self.confirm_delete {
                 // Only Enter agrees. F11 is the fullscreen key everywhere else in the
                 // program, and must not double as "yes, throw the photo away".
                 if enter {
@@ -1011,10 +1044,10 @@ impl eframe::App for Viewer {
 
                 if let Some(photo) = photo.clone() {
                     if plus {
-                        self.zoom_by(1.0, &photo, view, None, now);
+                        self.zoom_by(1.0, &photo, stage, None, now);
                     }
                     if minus {
-                        self.zoom_by(-1.0, &photo, view, None, now);
+                        self.zoom_by(-1.0, &photo, stage, None, now);
                     }
                 }
 
@@ -1023,7 +1056,7 @@ impl eframe::App for Viewer {
                 if notches.abs() > 0.0 {
                     let zooming = self.settings.mouse_wheel_zoom != ctrl;
                     match (zooming, photo.clone()) {
-                        (true, Some(photo)) => self.zoom_by(notches, &photo, view, pointer, now),
+                        (true, Some(photo)) => self.zoom_by(notches, &photo, stage, pointer, now),
                         // Nothing to zoom yet: the wheel still walks the folder, which is
                         // the only thing that can get the person off an unreadable file.
                         _ => {
@@ -1100,12 +1133,16 @@ impl eframe::App for Viewer {
                     // covers the screen.
                     if drag.clicked() && !modal_open {
                         self.last_move_time = now;
+                        // "The grey" means the empty space around the photo, and nothing
+                        // else. The canvas spans the whole window, so without taking the
+                        // controls out the rule undid itself: clicking low down to wake
+                        // the hidden bar counted as grey and un-maximised the window
+                        // instead of just showing the bar.
                         let photo_rect = Rect::from_center_size(stage.center() + self.pan, drawn);
-                        let on_the_photo = drag
-                            .interact_pointer_pos()
-                            .map(|p| photo_rect.contains(p))
-                            .unwrap_or(true);
-                        if !on_the_photo {
+                        let on_the_grey = drag.interact_pointer_pos().is_some_and(|p| {
+                            !photo_rect.contains(p) && !self.chrome_covers(screen, p)
+                        });
+                        if on_the_grey {
                             self.restore_window(&ctx);
                         }
                     }
@@ -1121,7 +1158,15 @@ impl eframe::App for Viewer {
                         self.pan.x.clamp(-slack.x, slack.x),
                         self.pan.y.clamp(-slack.y, slack.y),
                     );
-                    if true {
+                    // Only over the photo: the band, the strip and the corner button are
+                    // not things you drag.
+                    let over_photo = drag
+                        .hover_pos()
+                        .map(|p| {
+                            Rect::from_center_size(stage.center() + self.pan, drawn).contains(p)
+                        })
+                        .unwrap_or(false);
+                    if over_photo {
                         ui.ctx().set_cursor_icon(if drag.dragged() {
                             egui::CursorIcon::Grabbing
                         } else {
@@ -1292,7 +1337,7 @@ impl eframe::App for Viewer {
                             self.last_move_time = now;
                         }
                     }
-                    self.draw_bar(ui, screen, fade, zoom_percent, photo.clone(), view, now);
+                    self.draw_bar(ui, screen, fade, zoom_percent, photo.clone(), stage, now);
                 }
 
                 if self.show_settings {
@@ -1426,7 +1471,7 @@ impl Viewer {
         fade: f32,
         zoom_percent: f32,
         photo: Option<Arc<Photo>>,
-        view: Vec2,
+        stage: Rect,
         now: f64,
     ) {
         // Navigation, then zoom, then rotate, then delete / fullscreen / close — the same
@@ -1496,19 +1541,17 @@ impl Viewer {
             let key = slot.shrink2(Vec2::new(3.0, 6.0));
             let outline = Stroke::new(1.0, Color32::from_white_alpha((70.0 * fade) as u8));
 
-            if !interactive {
-                painter.rect_stroke(key, 4.0, outline, StrokeKind::Inside);
-                draw_icon(&painter, action, slot, ink);
-                continue;
-            }
-
-            let response = ui.interact(slot, egui::Id::unique(("lumen-bar", i)), Sense::click());
-            if response.hovered() {
+            // No `continue` here: the tail of this loop also places the zoom reading and
+            // advances `x` past it, so skipping it slid every control after ZoomIn 58 px
+            // sideways for as long as the bar was fading.
+            let response = interactive
+                .then(|| ui.interact(slot, egui::Id::unique(("lumen-bar", i)), Sense::click()));
+            if response.as_ref().is_some_and(|r| r.hovered()) {
                 painter.rect_filled(key, 4.0, Color32::from_white_alpha((34.0 * fade) as u8));
             }
             painter.rect_stroke(key, 4.0, outline, StrokeKind::Inside);
             draw_icon(&painter, action, slot, ink);
-            if response.hovered() && fade > 0.9 {
+            if response.as_ref().is_some_and(|r| r.hovered()) && fade > 0.9 {
                 painter.text(
                     Pos2::new(slot.center().x, bar.top() - 10.0),
                     Align2::CENTER_BOTTOM,
@@ -1520,19 +1563,19 @@ impl Viewer {
             // While the delete confirmation is up, the bar is dimmed but its buttons
             // stayed clickable underneath: one click on Next moved the photo and the
             // pending confirmation then pointed at a different file.
-            if response.clicked() && !self.confirm_delete {
+            if response.as_ref().is_some_and(|r| r.clicked()) && !self.confirm_delete {
                 self.last_move_time = now;
                 match action {
                     Action::Prev => self.go(-1),
                     Action::Next => self.go(1),
                     Action::ZoomOut => {
                         if let Some(p) = &photo {
-                            self.zoom_by(-1.0, p, view, None, now);
+                            self.zoom_by(-1.0, p, stage, None, now);
                         }
                     }
                     Action::ZoomIn => {
                         if let Some(p) = &photo {
-                            self.zoom_by(1.0, p, view, None, now);
+                            self.zoom_by(1.0, p, stage, None, now);
                         }
                     }
                     Action::ActualSize => self.toggle_actual_size(now),
@@ -1602,7 +1645,10 @@ impl Viewer {
             return;
         };
 
-        let rows = apps.len() + 1;
+        // The "Elegir otro programa…" row always, plus either the programs found or the
+        // one line saying there are none: with an empty list the panel used to be sized
+        // for one row and drew two, leaving the last one outside its own background.
+        let rows = apps.len().max(1) + 1;
         let row_height = 36.0;
         let panel = Rect::from_center_size(
             screen.center(),
@@ -1700,10 +1746,6 @@ impl Viewer {
             if let Err(why) = openwith::choose_other(&path) {
                 self.notice = Some((why, now));
             }
-            keep_open = false;
-        }
-
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
             keep_open = false;
         }
 
