@@ -59,29 +59,30 @@ struct Args {
     target: Option<PathBuf>,
     screenshot: Option<PathBuf>,
     fullscreen: Option<bool>,
+    /// Work that finishes without ever opening a window.
+    immediate: Option<Immediate>,
 }
 
-/// Work that finishes without ever opening a window.
 enum Immediate {
     RegisterShell,
     UnregisterShell,
 }
 
-fn parse_args() -> (Args, Option<Immediate>) {
+fn parse_args() -> Args {
     let mut args = Args {
         target: None,
         screenshot: None,
         fullscreen: None,
+        immediate: None,
     };
-    let mut immediate = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--screenshot" => args.screenshot = it.next().map(PathBuf::from),
             "--fullscreen" => args.fullscreen = Some(true),
             "--windowed" => args.fullscreen = Some(false),
-            "--register-shell" => immediate = Some(Immediate::RegisterShell),
-            "--unregister-shell" => immediate = Some(Immediate::UnregisterShell),
+            "--register-shell" => args.immediate = Some(Immediate::RegisterShell),
+            "--unregister-shell" => args.immediate = Some(Immediate::UnregisterShell),
             "--help" | "-h" => {
                 println!(
                     "{APP_NAME}\n\n  \
@@ -100,15 +101,15 @@ fn parse_args() -> (Args, Option<Immediate>) {
             _ => {}
         }
     }
-    (args, immediate)
+    args
 }
 
 fn main() -> eframe::Result {
-    let (args, immediate) = parse_args();
+    let args = parse_args();
 
     // Registering the context menu is a one-shot job for an installer; it must not
     // flash a window on its way past.
-    if let Some(job) = immediate {
+    if let Some(job) = args.immediate {
         let outcome = match job {
             Immediate::RegisterShell => shell::register(),
             Immediate::UnregisterShell => shell::unregister(),
@@ -126,14 +127,19 @@ fn main() -> eframe::Result {
     settings.save();
     let shooting = args.screenshot.is_some();
 
-    // No photo to show means the home screen, and the home screen is an ordinary
-    // window: the translucent sheet and the full-screen start belong to a photo
-    // covering the desktop, not to a list of folders.
-    let starts_at_home = !shooting
-        && !args
-            .target
-            .as_ref()
-            .is_some_and(|p| p.is_file() && loader::is_supported(p));
+    // Which screen this window opens on, decided here because it also settles whether
+    // the window can be see-through and whether it starts full screen: the translucent
+    // sheet and the full-screen start belong to a photo covering the desktop, not to a
+    // list of folders.
+    let starts_at_home = match args.target.as_ref() {
+        // A photo: the viewer, as always.
+        Some(target) if target.is_file() && loader::is_supported(target) => false,
+        // A folder, or a file this viewer cannot read: the launcher.
+        Some(_) => true,
+        // Nothing at all: the launcher, unless this is a check, which wants a picture
+        // of the viewer itself and draws a stand-in photo for it.
+        None => !shooting,
+    };
 
     let fullscreen = args
         .fullscreen
@@ -209,6 +215,9 @@ struct Anim {
 struct Prepared {
     tex: egui::TextureHandle,
     width: usize,
+    /// The photo this texture was built for. Kept here rather than in a second field
+    /// beside it, so the two can never be left disagreeing.
+    of: Option<PathBuf>,
 }
 
 /// Which of the two faces the window is showing.
@@ -223,9 +232,10 @@ enum Screen {
 struct Viewer {
     screen: Screen,
     home: home::Home,
-    /// True when this window started at the home screen, so Esc goes back there
-    /// instead of closing the program.
-    home_is_base: bool,
+    /// The screen this window opened on. Esc walks back towards it and closes once it is
+    /// reached, so a window launched on a photo from Explorer shuts rather than landing
+    /// the person in a launcher they never asked for.
+    root: Screen,
     settings: Settings,
     files: Vec<PathBuf>,
     index: usize,
@@ -235,7 +245,6 @@ struct Viewer {
     preloader: Preloader,
     stand_in: Option<Arc<Photo>>,
     prepared: Option<Prepared>,
-    prepared_for: Option<PathBuf>,
     rotation: i32,
     mode: Mode,
     shown_scale: f32,
@@ -271,9 +280,13 @@ impl Viewer {
         match args.target.as_ref().filter(|p| p.exists()) {
             // A folder: the context menu's "Abrir en Lumen Viewer", or a folder dropped
             // on the program. Show what is in it and let the person choose.
+            // Not canonicalised: on Windows that returns a `\\?\C:\…` verbatim path,
+            // which would be shown in the title and written into the recent list.
+            // A photo still gets canonicalised below, where it has to match an entry
+            // in the folder listing.
             Some(folder) if folder.is_dir() => {
-                let canonical = folder.canonicalize().unwrap_or_else(|_| folder.clone());
-                home.open_folder(&canonical);
+                let folder = std::path::absolute(folder).unwrap_or_else(|_| folder.clone());
+                home.open_folder(&folder);
             }
             Some(photo) if loader::is_supported(photo) => {
                 let canonical = photo.canonicalize().unwrap_or_else(|_| photo.clone());
@@ -298,14 +311,16 @@ impl Viewer {
             None => {}
         }
 
+        let root = if starts_at_home {
+            Screen::Home
+        } else {
+            Screen::Photo
+        };
+
         let mut viewer = Self {
-            screen: if starts_at_home {
-                Screen::Home
-            } else {
-                Screen::Photo
-            },
+            screen: root,
             home,
-            home_is_base: starts_at_home,
+            root,
             settings,
             files,
             index,
@@ -315,7 +330,6 @@ impl Viewer {
             preloader,
             stand_in,
             prepared: None,
-            prepared_for: None,
             rotation: 0,
             mode: Mode::Fit,
             shown_scale: 1.0,
@@ -396,12 +410,7 @@ impl Viewer {
         let count = self.files.len() as i32;
         let next = (self.index as i32 + delta).rem_euclid(count);
         self.index = next as usize;
-        self.rotation = 0;
-        self.mode = Mode::Fit;
-        self.anim = None;
-        self.pan = Vec2::ZERO;
-        self.prepared = None;
-        self.prepared_for = None;
+        self.reset_view();
         self.request_neighbours();
     }
 
@@ -417,6 +426,10 @@ impl Viewer {
         }
     }
 
+    // Deliberately not `clamp`: it panics when its bounds cross and returns NaN for a
+    // NaN input, while this chain survives both. A window reported as zero-sized while
+    // it is being created is exactly how the ratios above turn into NaN.
+    #[allow(clippy::manual_clamp)]
     fn fit_scale(&self, photo: &Photo, view: Vec2) -> f32 {
         let (w, h) = self.rotated_size(photo);
         if w <= 0.0 || h <= 0.0 {
@@ -483,11 +496,11 @@ impl Viewer {
             // version to ask for, and `clamp` panics when its floor exceeds its ceiling.
             (needed.div_ceil(256) * 256).clamp(64.min(orig), orig)
         };
-        let same_photo = self.prepared_for == self.current_path();
-        if let Some(prepared) = &self.prepared {
-            if same_photo && prepared.width as u32 == target {
-                return;
-            }
+        if let Some(prepared) = &self.prepared
+            && prepared.of == self.current_path()
+            && prepared.width as u32 == target
+        {
+            return;
         }
 
         let height = ((target as u64 * photo.height as u64) / orig as u64).max(1) as u32;
@@ -506,8 +519,8 @@ impl Viewer {
         self.prepared = Some(Prepared {
             width: pixels.width() as usize,
             tex,
+            of: self.current_path(),
         });
-        self.prepared_for = self.current_path();
     }
 
     // --- actions ----------------------------------------------------------
@@ -527,16 +540,13 @@ impl Viewer {
                 self.cache.remove(&path);
                 self.files.retain(|p| p != &path);
                 self.prepared = None;
-                self.prepared_for = None;
                 if self.files.is_empty() {
                     self.notice = Some(("No quedan fotos en la carpeta".into(), now));
                 } else {
                     if self.index >= self.files.len() {
                         self.index = self.files.len() - 1;
                     }
-                    self.rotation = 0;
-                    self.mode = Mode::Fit;
-                    self.pan = Vec2::ZERO;
+                    self.reset_view();
                     self.request_neighbours();
                     self.notice = Some(("Enviada a la papelera".into(), now));
                 }
@@ -767,6 +777,34 @@ impl eframe::App for Viewer {
             ctx.request_repaint();
         }
 
+        // ---- the picture the checks ask for, on either screen -------------
+        if let Some(target) = self.screenshot.clone() {
+            if self.shot_done.load(Ordering::SeqCst) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if self.frames >= 120 && !self.shot_requested {
+                self.shot_requested = true;
+                let done = self.shot_done.clone();
+                ctx.request_screenshot(move |image| {
+                    if let Some(dir) = target.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let mut bytes = Vec::with_capacity(image.width() * image.height() * 4);
+                    for px in image.pixels() {
+                        let [r, g, b, a] = px.to_srgba_unmultiplied();
+                        bytes.extend_from_slice(&[r, g, b, a]);
+                    }
+                    if let Some(buffer) = image::RgbaImage::from_raw(
+                        image.width() as u32,
+                        image.height() as u32,
+                        bytes,
+                    ) {
+                        let _ = buffer.save(&target);
+                    }
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+        }
+
         // The launcher is a different screen with its own input; nothing below applies
         // to it, so it is drawn and the frame ends here.
         if self.screen == Screen::Home {
@@ -798,8 +836,8 @@ impl eframe::App for Viewer {
         // away: being stuck on a corrupt JPEG with no way to step past it is worse than
         // the error itself. Only zooming needs a photo, because it needs its size.
         if !shooting {
-            let (left, right, escape, enter, f11, plus, minus, del, notches, ctrl) = ctx
-                .input(|i| {
+            let (left, right, escape, enter, f11, plus, minus, del, notches, ctrl) =
+                ctx.input(|i| {
                     (
                         i.key_pressed(egui::Key::ArrowLeft),
                         i.key_pressed(egui::Key::ArrowRight),
@@ -1059,34 +1097,6 @@ impl eframe::App for Viewer {
                 }
             }
         }
-
-        // ---- the picture the checks ask for ------------------------------
-        if let Some(target) = self.screenshot.clone() {
-            if self.shot_done.load(Ordering::SeqCst) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            } else if self.frames >= 120 && !self.shot_requested {
-                self.shot_requested = true;
-                let done = self.shot_done.clone();
-                ctx.request_screenshot(move |image| {
-                    if let Some(dir) = target.parent() {
-                        let _ = std::fs::create_dir_all(dir);
-                    }
-                    let mut bytes = Vec::with_capacity(image.width() * image.height() * 4);
-                    for px in image.pixels() {
-                        let [r, g, b, a] = px.to_srgba_unmultiplied();
-                        bytes.extend_from_slice(&[r, g, b, a]);
-                    }
-                    if let Some(buffer) = image::RgbaImage::from_raw(
-                        image.width() as u32,
-                        image.height() as u32,
-                        bytes,
-                    ) {
-                        let _ = buffer.save(&target);
-                    }
-                    done.store(true, Ordering::SeqCst);
-                });
-            }
-        }
     }
 }
 
@@ -1118,21 +1128,33 @@ impl Viewer {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         self.files = loader::folder_list(&canonical);
         self.index = self.files.iter().position(|p| p == &canonical).unwrap_or(0);
+        self.stand_in = None;
+        self.enter_photo_screen(ctx);
+        self.request_neighbours();
+        if self.settings.fullscreen_startup {
+            self.fullscreen = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        }
+    }
+
+    /// Everything about *how the current photo is being looked at*: the turns, the zoom,
+    /// the animation, where it has been dragged to and the texture built for it. These
+    /// six belong to the photo, not to the window, so every way of arriving at a new one
+    /// clears them together — a new field added here cannot be forgotten by one caller.
+    fn reset_view(&mut self) {
         self.rotation = 0;
         self.mode = Mode::Fit;
         self.pan = Vec2::ZERO;
         self.anim = None;
         self.prepared = None;
-        self.prepared_for = None;
+    }
+
+    /// Move to the photo screen, however the photo was chosen.
+    fn enter_photo_screen(&mut self, ctx: &egui::Context) {
+        self.reset_view();
         self.confirm_delete = false;
         self.screen = Screen::Photo;
-        self.request_neighbours();
-
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
-        if self.settings.fullscreen_startup {
-            self.fullscreen = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-        }
     }
 
     /// What Esc does: shut the settings panel, else go back to the launcher this window
@@ -1140,7 +1162,7 @@ impl Viewer {
     fn close_or_go_back(&mut self, ctx: &egui::Context) {
         if self.show_settings {
             self.show_settings = false;
-        } else if self.home_is_base {
+        } else if self.root == Screen::Home {
             self.back_to_home(ctx);
         } else {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1152,23 +1174,15 @@ impl Viewer {
     fn show_loose(&mut self, photo: Photo, ctx: &egui::Context) {
         self.files.clear();
         self.stand_in = Some(Arc::new(photo));
-        self.rotation = 0;
-        self.mode = Mode::Fit;
-        self.pan = Vec2::ZERO;
-        self.anim = None;
-        self.prepared = None;
-        self.prepared_for = None;
-        self.confirm_delete = false;
-        self.screen = Screen::Photo;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+        self.enter_photo_screen(ctx);
     }
 
     /// Back from a photo to the launcher it was opened from.
     fn back_to_home(&mut self, ctx: &egui::Context) {
         self.screen = Screen::Home;
         self.files.clear();
-        self.prepared = None;
-        self.prepared_for = None;
+        self.stand_in = None;
+        self.reset_view();
         self.show_settings = false;
         self.fullscreen = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));

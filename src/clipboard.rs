@@ -98,7 +98,6 @@ unsafe fn first_readable_file(handle: windows::Win32::Foundation::HANDLE) -> Opt
 /// A device-independent bitmap, as the clipboard stores it: a header, then the pixels.
 #[cfg(windows)]
 unsafe fn dib_to_image(handle: windows::Win32::Foundation::HANDLE) -> Result<DynamicImage, String> {
-    use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BI_RGB, BITMAPINFOHEADER};
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
     let global = windows::Win32::Foundation::HGLOBAL(handle.0);
@@ -107,8 +106,21 @@ unsafe fn dib_to_image(handle: windows::Win32::Foundation::HANDLE) -> Result<Dyn
     if base.is_null() {
         return Err("No se pudo abrir la imagen del portapapeles.".to_string());
     }
+    // Locked here, unlocked below whatever the reading decides.
+    let result = unsafe { read_dib(base, size) };
+    let _ = unsafe { GlobalUnlock(global) };
+    result
+}
 
-    let result = (|| {
+/// Read a locked device-independent bitmap. Split out from the locking above so the
+/// pixel work is not buried inside a closure at two extra levels of indentation.
+///
+/// # Safety
+/// `base` must point at `size` readable bytes, locked for the duration of the call.
+#[cfg(windows)]
+unsafe fn read_dib(base: *const u8, size: usize) -> Result<DynamicImage, String> {
+    use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BI_RGB, BITMAPINFOHEADER};
+    {
         let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
         if size < header_size {
             return Err("La imagen del portapapeles está truncada.".to_string());
@@ -132,7 +144,9 @@ unsafe fn dib_to_image(handle: windows::Win32::Foundation::HANDLE) -> Result<Dyn
         }
         let compression = header.biCompression;
         if compression != BI_RGB.0 && compression != BI_BITFIELDS.0 {
-            return Err("El portapapeles trae una imagen comprimida que este visor no abre.".to_string());
+            return Err(
+                "El portapapeles trae una imagen comprimida que este visor no abre.".to_string(),
+            );
         }
 
         // The pixels start after the header, after any colour masks, then after the
@@ -159,7 +173,8 @@ unsafe fn dib_to_image(handle: windows::Win32::Foundation::HANDLE) -> Result<Dyn
             return Err("La imagen del portapapeles está incompleta.".to_string());
         }
 
-        let pixels = unsafe { std::slice::from_raw_parts(base.add(offset), stride * height_u as usize) };
+        let pixels =
+            unsafe { std::slice::from_raw_parts(base.add(offset), stride * height_u as usize) };
         let mut rgba = RgbaImage::new(width_u, height_u);
 
         for y in 0..height_u {
@@ -169,11 +184,7 @@ unsafe fn dib_to_image(handle: windows::Win32::Foundation::HANDLE) -> Result<Dyn
                 let px = &row[x * channels..x * channels + channels];
                 // Windows stores these as blue, green, red.
                 let alpha = if channels == 4 { px[3] } else { 255 };
-                rgba.put_pixel(
-                    x as u32,
-                    y,
-                    image::Rgba([px[2], px[1], px[0], alpha]),
-                );
+                rgba.put_pixel(x as u32, y, image::Rgba([px[2], px[1], px[0], alpha]));
             }
         }
 
@@ -186,8 +197,5 @@ unsafe fn dib_to_image(handle: windows::Win32::Foundation::HANDLE) -> Result<Dyn
         }
 
         Ok(DynamicImage::ImageRgba8(rgba))
-    })();
-
-    let _ = unsafe { GlobalUnlock(global) };
-    result
+    }
 }

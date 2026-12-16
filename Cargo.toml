@@ -28,3 +28,12 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell",
 ] }
+
+[profile.release]
+# A viewer is judged on how fast it appears, and it is launched over and over from the
+# Explorer, so the binary is built for size and cold-start rather than for build time.
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"

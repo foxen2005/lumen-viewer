@@ -3,14 +3,14 @@
 //! It is a launcher, not a library. It keeps a short list of folders (see `places.rs`),
 //! shows what is inside the one you picked, and hands a photo to the viewer. There is no
 //! catalogue, no index and no background scanning: the folder is read when it is opened
-//! and the thumbnails live in memory for as long as the window does.
+//! and the thumbnails live in memory, capped, for as long as the window does.
 
 use crate::loader;
-use crate::places::{self, Places};
+use crate::places::{self, Entry, Places};
 use eframe::egui;
 use egui::{Color32, RichText, Vec2};
 use image::RgbaImage;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -19,6 +19,18 @@ const THUMB: u32 = 200;
 /// How wide a cell is on screen, thumbnail plus its padding and caption.
 const CELL: f32 = 150.0;
 const CELL_GAP: f32 = 10.0;
+const CELL_CAPTION: f32 = 20.0;
+
+/// Most thumbnails kept as graphics-card textures at one time. Each is 200×200 RGBA,
+/// about 160 KB, so this is roughly 50 MB. Without a cap, scrolling a folder of 5,000
+/// photos would hand the graphics card every one of them and never give any back.
+const MAX_THUMBS: usize = 320;
+/// A thumbnail not drawn for this many frames is a candidate to be dropped, so that
+/// scrolling back up does not throw away what is just off the top of the window.
+const THUMB_GRACE: u64 = 120;
+
+/// Longest name shown under a thumbnail.
+const CAPTION_CHARS: usize = 20;
 
 /// What the home screen wants the application to do next.
 pub enum HomeAction {
@@ -32,30 +44,55 @@ pub enum HomeAction {
     Quit,
 }
 
+/// A thumbnail's one state, rather than three containers that have to agree.
+enum Thumb {
+    Pending,
+    Ready {
+        texture: egui::TextureHandle,
+        /// Frame it was last drawn on, so the oldest can be dropped first.
+        last_drawn: u64,
+    },
+    Failed,
+}
+
+/// One photo in the grid: its path, and the caption as it will be painted. The caption
+/// is built once when the folder is read, not per frame per visible cell.
+struct Cell {
+    path: PathBuf,
+    caption: String,
+}
+
 pub struct Home {
     pub places: Places,
     /// The folder being shown, and the photos in it.
     folder: Option<PathBuf>,
-    entries: Vec<PathBuf>,
-    /// Thumbnails already decoded, and the ones asked for but not back yet.
-    thumbs: HashMap<PathBuf, egui::TextureHandle>,
-    asked: HashSet<PathBuf>,
-    failed: HashSet<PathBuf>,
-    requests: Sender<PathBuf>,
-    results: Receiver<(PathBuf, Option<RgbaImage>)>,
-    /// A message shown under the title, e.g. after registering the context menu.
+    entries: Vec<Cell>,
+    thumbs: HashMap<PathBuf, Thumb>,
+    /// Bumped on every folder change. A result tagged with an older one belongs to a
+    /// folder nobody is looking at any more and is thrown away rather than uploaded.
+    generation: u64,
+    frame: u64,
+    requests: Sender<(u64, PathBuf)>,
+    results: Receiver<(u64, PathBuf, Option<RgbaImage>)>,
+    /// `Places::listing` asks the filesystem whether each folder still exists, so it is
+    /// kept rather than rebuilt for every frame the launcher is on screen.
+    listing: Vec<Entry>,
+    /// Whether the context-menu entry is installed. Looked up once, then kept in step
+    /// from what register/unregister returned, instead of reading the registry a frame.
+    shell_registered: Option<bool>,
+    /// A message shown under the title.
     notice: Option<String>,
 }
 
 impl Home {
     pub fn new() -> Self {
-        let (req_tx, req_rx) = channel::<PathBuf>();
-        let (res_tx, res_rx) = channel::<(PathBuf, Option<RgbaImage>)>();
+        let (req_tx, req_rx) = channel::<(u64, PathBuf)>();
+        let (res_tx, res_rx) = channel::<(u64, PathBuf, Option<RgbaImage>)>();
 
         // One worker is enough: thumbnails are only ever wanted for what is on screen,
         // and decoding them in order keeps the folder appearing top to bottom.
         std::thread::spawn(move || {
-            while let Ok(path) = req_rx.recv() {
+            while let Ok((generation, path)) = req_rx.recv() {
                 let thumb = loader::load(&path).ok().map(|photo| {
                     let longest = photo.width.max(photo.height).max(1);
                     let factor = THUMB as f32 / longest as f32;
@@ -67,21 +104,25 @@ impl Home {
                         loader::quality_resize(&photo.rgba, w, h)
                     }
                 });
-                if res_tx.send((path, thumb)).is_err() {
+                if res_tx.send((generation, path, thumb)).is_err() {
                     break;
                 }
             }
         });
 
+        let places = Places::load();
+        let listing = places.listing();
         Self {
-            places: Places::load(),
+            places,
             folder: None,
             entries: Vec::new(),
             thumbs: HashMap::new(),
-            asked: HashSet::new(),
-            failed: HashSet::new(),
+            generation: 0,
+            frame: 0,
             requests: req_tx,
             results: res_rx,
+            listing,
+            shell_registered: None,
             notice: None,
         }
     }
@@ -92,13 +133,20 @@ impl Home {
             self.notice = Some(format!("Ya no existe: {}", folder.display()));
             return;
         }
-        self.entries = read_photos(folder);
+        self.entries = loader::photos_in(folder)
+            .into_iter()
+            .map(|path| Cell {
+                caption: ellipsize(&places::label_for(&path), CAPTION_CHARS),
+                path,
+            })
+            .collect();
         self.folder = Some(folder.to_path_buf());
         self.places.visited(folder);
-        // Thumbnails of the previous folder are of no use now.
+        self.listing = self.places.listing();
+        // Thumbnails of the previous folder are of no use now, and the worker may still
+        // be decoding some of them: the new generation makes those results land nowhere.
         self.thumbs.clear();
-        self.asked.clear();
-        self.failed.clear();
+        self.generation += 1;
         self.notice = None;
     }
 
@@ -108,42 +156,76 @@ impl Home {
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
-        while let Ok((path, thumb)) = self.results.try_recv() {
-            match thumb {
+        while let Ok((generation, path, thumb)) = self.results.try_recv() {
+            if generation != self.generation {
+                continue;
+            }
+            let state = match thumb {
                 Some(rgba) => {
                     let size = [rgba.width() as usize, rgba.height() as usize];
                     let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                    let tex = ctx.load_texture(
-                        path.to_string_lossy().into_owned(),
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    );
-                    self.thumbs.insert(path, tex);
+                    Thumb::Ready {
+                        texture: ctx.load_texture(
+                            path.to_string_lossy().into_owned(),
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ),
+                        last_drawn: self.frame,
+                    }
                 }
-                None => {
-                    self.failed.insert(path);
-                }
-            }
+                None => Thumb::Failed,
+            };
+            self.thumbs.insert(path, state);
         }
     }
 
     /// Ask for a thumbnail once, the first time its cell is actually on screen.
     fn want_thumb(&mut self, path: &Path) {
-        if self.thumbs.contains_key(path) || self.failed.contains(path) {
+        if self.thumbs.contains_key(path) {
             return;
         }
-        if self.asked.insert(path.to_path_buf()) {
-            let _ = self.requests.send(path.to_path_buf());
+        self.thumbs.insert(path.to_path_buf(), Thumb::Pending);
+        let _ = self.requests.send((self.generation, path.to_path_buf()));
+    }
+
+    fn anything_decoding(&self) -> bool {
+        self.thumbs.values().any(|t| matches!(t, Thumb::Pending))
+    }
+
+    /// Give back the textures nobody has looked at for a while, once there are more of
+    /// them than `MAX_THUMBS`. Dropping the entry entirely means the thumbnail is simply
+    /// asked for again if the person scrolls back.
+    fn evict(&mut self) {
+        if self.thumbs.len() <= MAX_THUMBS {
+            return;
+        }
+        let cutoff = self.frame.saturating_sub(THUMB_GRACE);
+        let mut stale: Vec<(u64, PathBuf)> = self
+            .thumbs
+            .iter()
+            .filter_map(|(path, thumb)| match thumb {
+                Thumb::Ready { last_drawn, .. } if *last_drawn < cutoff => {
+                    Some((*last_drawn, path.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        // Oldest first, so the most recently seen survive.
+        stale.sort_by_key(|(last_drawn, _)| *last_drawn);
+        let excess = self.thumbs.len() - MAX_THUMBS;
+        for (_, path) in stale.into_iter().take(excess) {
+            self.thumbs.remove(&path);
         }
     }
 
     // -----------------------------------------------------------------------
 
     pub fn draw(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> Option<HomeAction> {
+        self.frame += 1;
         self.pump(ctx);
         // Only keep the frames coming while thumbnails are still arriving; once the
         // folder is drawn the window can sit still like any other application.
-        if self.asked.len() > self.thumbs.len() + self.failed.len() {
+        if self.anything_decoding() {
             ctx.request_repaint();
         }
         let mut action = None;
@@ -162,12 +244,8 @@ impl Home {
             }
         }
 
-        // Ctrl+V, the same thing the "Pegar" button does.
-        let pasting = ctx.input(|i| i.key_pressed(egui::Key::V) && i.modifiers.ctrl);
-        if pasting {
-            if let Some(action) = self.paste() {
-                return Some(action);
-            }
+        if ctx.input(|i| i.key_pressed(egui::Key::V) && i.modifiers.ctrl) {
+            action = self.paste();
         }
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -179,7 +257,6 @@ impl Home {
             }
         }
 
-        let mut pasted = None;
         egui::Panel::top("home_header")
             .exact_size(64.0)
             .frame(panel_frame())
@@ -191,10 +268,10 @@ impl Home {
                             .size(20.0)
                             .color(Color32::from_rgb(235, 235, 235)),
                     );
-                    if let Some(folder) = self.folder.clone() {
+                    if let Some(folder) = self.folder.as_deref() {
                         ui.label(RichText::new("·").color(Color32::from_gray(90)));
                         ui.label(
-                            RichText::new(folder.to_string_lossy())
+                            RichText::new(places::display_path(folder))
                                 .size(13.0)
                                 .color(Color32::from_gray(150)),
                         );
@@ -204,25 +281,21 @@ impl Home {
                         if ui.button("Ajustes").clicked() {
                             action = Some(HomeAction::OpenSettings);
                         }
-                        if ui.button("Abrir carpeta…").clicked() {
-                            if let Some(folder) = pick_folder() {
-                                self.open_folder(&folder);
-                            }
+                        if ui.button("Abrir carpeta…").clicked()
+                            && let Some(folder) = pick_folder()
+                        {
+                            self.open_folder(&folder);
                         }
                         if ui
                             .button("Pegar")
                             .on_hover_text("Ver lo que haya en el portapapeles (Ctrl+V)")
                             .clicked()
                         {
-                            pasted = self.paste();
+                            action = self.paste();
                         }
                     });
                 });
             });
-
-        if pasted.is_some() {
-            return pasted;
-        }
 
         egui::Panel::left("home_places")
             .exact_size(240.0)
@@ -237,16 +310,16 @@ impl Home {
                     ui.add_space(6.0);
                     ui.label(RichText::new(message).color(Color32::from_rgb(230, 180, 110)));
                 }
-                match self.folder.clone() {
-                    Some(_) => {
-                        if let Some(path) = self.draw_grid(ui) {
-                            action = Some(HomeAction::OpenPhoto(path));
-                        }
+                if self.folder.is_some() {
+                    if let Some(path) = self.draw_grid(ui) {
+                        action = Some(HomeAction::OpenPhoto(path));
                     }
-                    None => self.draw_empty(ui),
+                } else {
+                    self.draw_empty(ui);
                 }
             });
 
+        self.evict();
         action
     }
 
@@ -259,8 +332,7 @@ impl Home {
         );
         ui.add_space(6.0);
 
-        let listing = self.places.listing();
-        if listing.is_empty() {
+        if self.listing.is_empty() {
             ui.label(
                 RichText::new("Todavía ninguna.")
                     .size(12.0)
@@ -271,11 +343,12 @@ impl Home {
         let mut open: Option<PathBuf> = None;
         let mut pin: Option<PathBuf> = None;
         let mut forget: Option<PathBuf> = None;
+        let current = self.folder.clone();
 
         egui::ScrollArea::vertical()
             .id_salt("places_scroll")
             .show(ui, |ui| {
-                for entry in &listing {
+                for entry in &self.listing {
                     ui.horizontal(|ui| {
                         let star = if entry.pinned { "★" } else { "☆" };
                         if ui
@@ -289,11 +362,13 @@ impl Home {
                         {
                             pin = Some(entry.path.clone());
                         }
-                        let label = places::label_for(&entry.path);
-                        let selected = self.folder.as_deref() == Some(entry.path.as_path());
+                        let selected = current.as_deref() == Some(entry.path.as_path());
                         if ui
-                            .selectable_label(selected, RichText::new(label).size(13.0))
-                            .on_hover_text(entry.path.to_string_lossy())
+                            .selectable_label(
+                                selected,
+                                RichText::new(places::label_for(&entry.path)).size(13.0),
+                            )
+                            .on_hover_text(places::display_path(&entry.path))
                             .clicked()
                         {
                             open = Some(entry.path.clone());
@@ -321,14 +396,12 @@ impl Home {
                     );
                     ui.add_space(6.0);
                     for (label, path) in well_known {
+                        let selected = current.as_deref() == Some(path.as_path());
                         if ui
-                            .selectable_label(
-                                self.folder.as_deref() == Some(path.as_path()),
-                                RichText::new(label).size(13.0),
-                            )
+                            .selectable_label(selected, RichText::new(*label).size(13.0))
                             .clicked()
                         {
-                            open = Some(path);
+                            open = Some(path.clone());
                         }
                     }
                 }
@@ -336,9 +409,11 @@ impl Home {
 
         if let Some(path) = pin {
             self.places.toggle_pin(&path);
+            self.listing = self.places.listing();
         }
         if let Some(path) = forget {
             self.places.forget(&path);
+            self.listing = self.places.listing();
         }
         if let Some(path) = open {
             self.open_folder(&path);
@@ -357,7 +432,9 @@ impl Home {
 
             #[cfg(windows)]
             {
-                let registered = crate::shell::is_registered();
+                let registered = *self
+                    .shell_registered
+                    .get_or_insert_with(crate::shell::is_registered);
                 let text = if registered {
                     "Quitar «Abrir en Lumen Viewer» del menú de carpetas"
                 } else {
@@ -365,14 +442,22 @@ impl Home {
                 };
                 if ui.button(text).clicked() {
                     let outcome = if registered {
-                        crate::shell::unregister().map(|_| "Quitado del menú contextual.")
+                        crate::shell::unregister()
+                            .map(|_| (false, "Quitado del menú contextual.".to_string()))
                     } else {
                         crate::shell::register().map(|_| {
-                            "Añadido. En Windows 11 aparece dentro de «Mostrar más opciones»."
+                            (
+                                true,
+                                "Añadido. En Windows 11 aparece dentro de «Mostrar más opciones»."
+                                    .to_string(),
+                            )
                         })
                     };
                     self.notice = Some(match outcome {
-                        Ok(message) => message.to_string(),
+                        Ok((now_registered, message)) => {
+                            self.shell_registered = Some(now_registered);
+                            message
+                        }
                         Err(e) => format!("No se pudo cambiar el menú: {e}"),
                     });
                 }
@@ -384,39 +469,40 @@ impl Home {
     fn draw_grid(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
         if self.entries.is_empty() {
             ui.add_space(20.0);
-            ui.label(
-                RichText::new("No hay fotos en esta carpeta.")
-                    .color(Color32::from_gray(130)),
-            );
+            ui.label(RichText::new("No hay fotos en esta carpeta.").color(Color32::from_gray(130)));
             return None;
         }
+
+        let columns = ((ui.available_width() + CELL_GAP) / (CELL + CELL_GAP))
+            .floor()
+            .max(1.0) as usize;
+        let rows = self.entries.len().div_ceil(columns);
+        let row_height = CELL + CELL_CAPTION + CELL_GAP;
 
         let mut chosen = None;
         // The list is only read here, so it is moved out and put back rather than copied
         // every frame: a folder of 5,000 photos was allocating 5,000 paths per frame.
         let entries = std::mem::take(&mut self.entries);
-        let columns = ((ui.available_width() + CELL_GAP) / (CELL + CELL_GAP))
-            .floor()
-            .max(1.0) as usize;
 
         egui::ScrollArea::vertical()
             .id_salt("grid_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let clip = ui.clip_rect();
-                egui::Grid::new("thumb_grid")
-                    .spacing(Vec2::splat(CELL_GAP))
-                    .show(ui, |ui| {
-                        for (i, path) in entries.iter().enumerate() {
-                            let response = self.draw_cell(ui, path, clip);
-                            if response {
-                                chosen = Some(path.clone());
-                            }
-                            if (i + 1) % columns == 0 {
-                                ui.end_row();
+            // Only the rows on screen are laid out at all. Allocating a rect and an id
+            // for all 5,000 cells to draw the forty that are visible is most of the cost
+            // of a big folder.
+            .show_rows(ui, row_height, rows, |ui, row_range| {
+                for row in row_range {
+                    ui.horizontal(|ui| {
+                        for column in 0..columns {
+                            let Some(cell) = entries.get(row * columns + column) else {
+                                break;
+                            };
+                            if self.draw_cell(ui, cell) {
+                                chosen = Some(cell.path.clone());
                             }
                         }
                     });
+                }
             });
 
         self.entries = entries;
@@ -424,38 +510,42 @@ impl Home {
     }
 
     /// One cell: the picture once it is ready, its name underneath. Returns true if clicked.
-    fn draw_cell(&mut self, ui: &mut egui::Ui, path: &Path, clip: egui::Rect) -> bool {
+    fn draw_cell(&mut self, ui: &mut egui::Ui, cell: &Cell) -> bool {
         let (rect, response) =
-            ui.allocate_exact_size(Vec2::new(CELL, CELL + 20.0), egui::Sense::click());
-
-        // Only what the person can actually see is worth decoding.
-        if !ui.is_rect_visible(rect) || !clip.intersects(rect) {
+            ui.allocate_exact_size(Vec2::new(CELL, CELL + CELL_CAPTION), egui::Sense::click());
+        if !ui.is_rect_visible(rect) {
             return false;
         }
-        self.want_thumb(path);
+        self.want_thumb(&cell.path);
 
         let painter = ui.painter();
         let picture = egui::Rect::from_min_size(rect.min, Vec2::splat(CELL));
-
         if response.hovered() {
             painter.rect_filled(rect, 4.0, Color32::from_white_alpha(14));
         }
 
-        match self.thumbs.get(path) {
-            Some(tex) => {
-                let size = tex.resolution_vec2();
+        let frame = self.frame;
+        match self.thumbs.get_mut(&cell.path) {
+            Some(Thumb::Ready {
+                texture,
+                last_drawn,
+            }) => {
+                *last_drawn = frame;
+                let size = texture.resolution_vec2();
                 let factor = (CELL / size.x).min(CELL / size.y);
-                let drawn = Vec2::new(size.x * factor, size.y * factor);
-                let at = egui::Rect::from_center_size(picture.center(), drawn);
+                let at = egui::Rect::from_center_size(
+                    picture.center(),
+                    Vec2::new(size.x * factor, size.y * factor),
+                );
                 painter.image(
-                    tex.id(),
+                    texture.id(),
                     at,
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     Color32::WHITE,
                 );
             }
-            None => {
-                let shade = if self.failed.contains(path) {
+            other => {
+                let shade = if matches!(other, Some(Thumb::Failed)) {
                     Color32::from_rgb(60, 32, 32)
                 } else {
                     Color32::from_white_alpha(10)
@@ -467,7 +557,7 @@ impl Home {
         painter.text(
             egui::pos2(picture.center().x, rect.max.y - 9.0),
             egui::Align2::CENTER_CENTER,
-            ellipsize(&places::label_for(path), 20),
+            &cell.caption,
             egui::FontId::proportional(11.0),
             Color32::from_gray(165),
         );
@@ -492,12 +582,7 @@ impl Home {
 
     /// The first thing dropped on the window this frame.
     fn take_dropped(&self, ctx: &egui::Context) -> Option<PathBuf> {
-        ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .first()
-                .map(|f| f.path().to_path_buf())
-        })
+        ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
     }
 }
 
@@ -507,25 +592,6 @@ fn panel_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(Color32::from_rgb(20, 20, 22))
         .inner_margin(egui::Margin::symmetric(10, 4))
-}
-
-/// Every photo in a folder, sorted by name the way the viewer sorts them.
-pub fn read_photos(folder: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && loader::is_supported(p))
-        .collect();
-    files.sort_by_key(|p| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_lowercase()
-    });
-    files
 }
 
 fn ellipsize(text: &str, limit: usize) -> String {

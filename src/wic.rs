@@ -8,54 +8,30 @@
 //! The cost is honest and worth stating: on a machine without those codecs the file
 //! cannot be opened, and the message below says exactly that instead of failing vaguely.
 
-use crate::loader::Photo;
 use image::{DynamicImage, RgbaImage};
 use std::path::Path;
 
 /// Extensions WIC is asked for. Everything else keeps going through `image`.
+/// This is one row of `loader::DECODERS`.
 pub const WIC_FORMATS: [&str; 5] = ["heic", "heif", "hif", "avif", "jxr"];
 
-pub fn handles(path: &Path) -> bool {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some(ext) => WIC_FORMATS.contains(&ext.to_ascii_lowercase().as_str()),
-        None => false,
-    }
-}
-
 #[cfg(not(windows))]
-pub fn load(_path: &Path) -> Result<Photo, String> {
+pub fn decode(_path: &Path) -> Result<DynamicImage, String> {
     Err("HEIC y AVIF solo se abren en Windows en esta versión.".to_string())
 }
 
 #[cfg(windows)]
-pub fn load(path: &Path) -> Result<Photo, String> {
-    let img = decode(path)?;
-    // HEIC from a phone is nearly always rotated by tag rather than by pixels.
-    let img = crate::loader::apply_orientation(img, crate::loader::exif_orientation(path));
-    Ok(Photo::from_dynamic(img))
-}
-
-#[cfg(windows)]
-fn decode(path: &Path) -> Result<DynamicImage, String> {
+pub fn decode(path: &Path) -> Result<DynamicImage, String> {
     use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
-        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
-    };
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+        WICDecodeMetadataCacheOnDemand,
     };
     use windows::core::HSTRING;
 
     let wide = HSTRING::from(path.as_os_str());
 
     unsafe {
-        // Ignore the result: a thread already initialised for another model is fine,
-        // and WIC is happy either way.
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("WIC no está disponible en este sistema ({e})"))?;
+        let factory = factory()?;
 
         let decoder = factory
             .CreateDecoderFromFilename(
@@ -110,6 +86,32 @@ fn decode(path: &Path) -> Result<DynamicImage, String> {
             .ok_or_else(|| "WIC: no se pudo armar la imagen.".to_string())?;
         Ok(DynamicImage::ImageRgba8(buffer))
     }
+}
+
+/// WIC's factory, created once per thread. The thumbnail worker is one long-lived
+/// thread, so a folder of 300 HEICs used to build the factory 300 times.
+#[cfg(windows)]
+fn factory() -> Result<windows::Win32::Graphics::Imaging::IWICImagingFactory, String> {
+    use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    };
+
+    thread_local! {
+        static FACTORY: std::cell::OnceCell<Option<IWICImagingFactory>> =
+            const { std::cell::OnceCell::new() };
+    }
+
+    FACTORY.with(|cell| {
+        cell.get_or_init(|| unsafe {
+            // Ignore the result: a thread already initialised for another model is fine,
+            // and WIC is happy either way.
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
+        })
+        .clone()
+        .ok_or_else(|| "WIC no está disponible en este sistema.".to_string())
+    })
 }
 
 #[cfg(windows)]

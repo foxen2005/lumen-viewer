@@ -27,12 +27,85 @@ y anotados en [`MECHANICS.md`](MECHANICS.md) con la dirección exacta de donde s
 * Pinta por GPU (quad con textura) y reduce con un filtro de calidad en el procesador, así
   que una foto de 24 MP se ve limpia y se mueve con fluidez.
 
+## Dos formas de abrirlo
+
+**Con una foto** — doble clic en el Explorador, o arrastrada sobre el ejecutable: se abre el
+visor directo, como siempre.
+
+**Sin nada** — desde el menú inicio: se abre la pantalla de inicio, que es un **lanzador, no
+una biblioteca**. No indexa nada, no guarda miniaturas en disco y no deja ningún proceso en
+segundo plano: lee las carpetas en el momento en que las abres.
+
+* Carpetas recientes (las últimas 12) y carpetas fijadas con ★, en tu propio orden.
+* Accesos directos a Imágenes, Escritorio y Descargas.
+* Rejilla de miniaturas de la carpeta abierta; las miniaturas se descodifican solo para las
+  celdas que están a la vista.
+* Soltar una foto o una carpeta sobre la ventana.
+* **Pegar** (Ctrl+V): abre el archivo copiado en el Explorador, o muestra directamente una
+  captura de pantalla que esté en el portapapeles.
+* Ajustes.
+
+Queda fuera a propósito: álbumes, etiquetas, caras, importar y exportar. Ahí empieza el
+organizador, que es otro programa.
+
+## Formatos
+
+| Familia | Extensiones | Cómo |
+|---|---|---|
+| Fotos | JPEG, PNG, GIF, BMP, WebP, TIFF | nativo, con orientación EXIF |
+| Photoshop | `.psd`, `.psb` | **solo la composición aplanada**, de lectura |
+| Illustrator | `.ai` | **solo la primera página**, de lectura |
+| RAW de cámara | CR2, CR3, CRW, NEF, NRW, ARW, SRF, SR2, RAF, ORF, RW2, PEF, DNG, IIQ | la vista previa que incrustó la cámara |
+| HEIC / AVIF | `.heic`, `.heif`, `.hif`, `.avif`, `.jxr` | vía WIC, el decodificador de Windows |
+
+Tres advertencias que conviene saber de antemano:
+
+* Un **PSD** se ve a resolución completa solo si está en **RGB o escala de grises** y
+  Photoshop lo guardó con *Maximizar compatibilidad* (es esa opción la que escribe la
+  composición aplanada dentro del archivo). Nunca se dibujan las capas.
+
+  Los PSD en **CMYK** —casi todo lo de imprenta—, Lab o duotono no se pueden leer a tamaño
+  completo. En esos casos el visor cae a la **vista previa en RGB** que Photoshop incrusta en
+  todos sus archivos: se ve, pero pequeña, de un par de cientos de píxeles. Es exactamente la
+  misma "dificultad" con la que Picasa abría estos archivos.
+* Un **.ai** solo se puede mostrar si Illustrator lo guardó con *Crear archivo PDF
+  compatible* — los `.ai` son PDF por dentro. Hace falta `pdfium.dll` junto al ejecutable
+  (o instalada en el sistema); sin ella los `.ai` avisan y el resto sigue funcionando.
+* **HEIC** necesita la *Extensión de imagen HEVC* de la Microsoft Store, y AVIF en Windows 10
+  la *Extensión de imagen AV1*. Son códecs del sistema, no del visor.
+
+De un **RAW** se muestra el JPEG a tamaño completo que escribió la cámara, no un revelado de
+los datos del sensor: lleva el color que la cámara decidió y hace que un RAW de 45 MP se abra
+al instante en vez de después de un segundo de proceso.
+
+## «Abrir en Lumen Viewer» en el menú de carpetas
+
+```
+lumen_viewer.exe --register-shell      # añadir
+lumen_viewer.exe --unregister-shell    # quitar
+```
+
+También está el botón en la pantalla de inicio. Escribe dos entradas bajo
+`HKEY_CURRENT_USER\Software\Classes`, así que **no pide permisos de administrador** y no
+toca a los demás usuarios del equipo:
+
+| Clave | Argumento | Cuándo aparece |
+|---|---|---|
+| `Directory\shell` | `%1` | clic derecho sobre el icono de una carpeta |
+| `Directory\Background\shell` | `%V` | clic derecho en el vacío, dentro de una carpeta |
+
+El argumento no es el mismo en los dos casos: en el fondo de la carpeta `%1` llega vacío y hay
+que usar `%V`. Es el error clásico de esta función.
+
+En **Windows 11** son entradas clásicas, así que salen dentro de *Mostrar más opciones*
+(o con Shift+F10), no en el menú corto nuevo. Entrar al menú corto exige empaquetar la
+aplicación con un *sparse package* y un manejador COM `IExplorerCommand`; no está hecho.
+
 ## Compilar
 
 Hace falta Rust estable (probado con 1.100) en Windows:
 
 ```
-cd app
 cargo build --release
 ```
 
@@ -52,8 +125,12 @@ aplicación* en el Explorador.
 | Opción | Qué hace |
 |---|---|
 | `<foto>` | abre esa foto y recorre su carpeta |
+| `<carpeta>` | abre la pantalla de inicio en esa carpeta |
+| *(nada)* | abre la pantalla de inicio |
 | `--fullscreen` | fuerza pantalla completa |
 | `--windowed` | fuerza ventana |
+| `--register-shell` | añade «Abrir en Lumen Viewer» al menú de carpetas y sale |
+| `--unregister-shell` | lo quita y sale |
 | `--screenshot <archivo.png>` | dibuja unos cuadros, guarda la imagen de la ventana y sale (lo usan las comprobaciones automáticas; no roba el foco) |
 
 ## Teclas
@@ -61,7 +138,7 @@ aplicación* en el Explorador.
 | Tecla | Qué hace |
 |---|---|
 | ← / → | foto anterior / siguiente |
-| Esc | cerrar |
+| Esc | volver a la pantalla de inicio si vienes de ahí; si no, cerrar |
 | Enter o F11 | pantalla completa |
 | + / - | acercar / alejar (factor 1,15 por paso) |
 | Supr | enviar a la papelera, con confirmación (Enter confirma, Esc cancela) |
@@ -98,3 +175,11 @@ de color de pantalla.
 El original es parte de un organizador de fotos, así que su barra tenía además botones para
 subir a la web, marcar con estrella, abrir el organizador, la tira de miniaturas y el pase de
 diapositivas. Nada de eso está aquí: esto es solo el visor.
+
+Otras dos cosas que conviene tener claras:
+
+* Una foto abierta **desde la pantalla de inicio** se dibuja sobre una ventana opaca, no sobre
+  el escritorio. Si una ventana puede ser translúcida o no se decide al crearla y no se puede
+  cambiar después; lo demás del *feel* (sin bordes, pantalla completa, la barra) sí se aplica.
+  Abriendo la foto directamente desde el Explorador, el fondo translúcido funciona como debe.
+* `color_management` se guarda pero todavía no hace nada.

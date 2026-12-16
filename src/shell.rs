@@ -41,15 +41,18 @@ mod windows_impl {
     use super::{ENTRY, LABEL};
     use windows_registry::CURRENT_USER;
 
+    /// Where the entry goes, and what Explorer substitutes there.
     /// `Directory\shell\…` gets `%1`; `Directory\Background\shell\…` gets `%V`.
-    fn places() -> [(String, &'static str); 2] {
-        [
-            (format!(r"Software\Classes\Directory\shell\{ENTRY}"), "%1"),
-            (
-                format!(r"Software\Classes\Directory\Background\shell\{ENTRY}"),
-                "%V",
-            ),
-        ]
+    ///
+    /// A table of borrowed strings rather than built ones: `is_registered` is called
+    /// while the launcher is on screen, and it had been allocating two paths each time.
+    const PLACES: [(&str, &str); 2] = [
+        (r"Software\Classes\Directory\shell", "%1"),
+        (r"Software\Classes\Directory\Background\shell", "%V"),
+    ];
+
+    fn key_path(parent: &str) -> String {
+        format!(r"{parent}\{ENTRY}")
     }
 
     fn exe_path() -> Result<String, String> {
@@ -60,7 +63,8 @@ mod windows_impl {
 
     pub fn register() -> Result<(), String> {
         let exe = exe_path()?;
-        for (path, argument) in places() {
+        for (parent, argument) in PLACES {
+            let path = key_path(parent);
             let key = CURRENT_USER
                 .create(&path)
                 .map_err(|e| format!("No se pudo crear {path}: {e}"))?;
@@ -74,7 +78,7 @@ mod windows_impl {
                 .create(format!(r"{path}\command"))
                 .map_err(|e| format!("No se pudo crear {path}\\command: {e}"))?;
             command
-                .set_string("", &format!("\"{exe}\" \"{argument}\""))
+                .set_string("", format!("\"{exe}\" \"{argument}\""))
                 .map_err(|e| format!("No se pudo escribir el comando: {e}"))?;
         }
         Ok(())
@@ -84,11 +88,12 @@ mod windows_impl {
     /// is already gone is not an error: uninstalling twice must still succeed.
     pub fn unregister() -> Result<(), String> {
         let mut failures = Vec::new();
-        for (path, _) in places() {
-            if let Err(e) = CURRENT_USER.remove_tree(&path) {
-                if CURRENT_USER.open(&path).is_ok() {
-                    failures.push(format!("{path}: {e}"));
-                }
+        for (parent, _) in PLACES {
+            let path = key_path(parent);
+            if let Err(e) = CURRENT_USER.remove_tree(&path)
+                && CURRENT_USER.open(&path).is_ok()
+            {
+                failures.push(format!("{path}: {e}"));
             }
         }
         if failures.is_empty() {
@@ -99,9 +104,11 @@ mod windows_impl {
     }
 
     pub fn is_registered() -> bool {
-        places()
-            .iter()
-            .all(|(path, _)| CURRENT_USER.open(format!(r"{path}\command")).is_ok())
+        PLACES.iter().all(|(parent, _)| {
+            CURRENT_USER
+                .open(format!(r"{}\command", key_path(parent)))
+                .is_ok()
+        })
     }
 }
 

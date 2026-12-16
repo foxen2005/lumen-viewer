@@ -5,19 +5,68 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-/// Photographs, as the original's own extension table carries them (0x758f40 / 0x759ce0).
-pub const SUPPORTED: [&str; 8] = ["jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff"];
+/// One way of turning a file into a picture.
+///
+/// Everything the viewer can open is one of these plus the `image` crate, which is the
+/// fallback for ordinary photographs. Keeping the extensions, the function and the EXIF
+/// rule in a single row is what stops the three from drifting apart: adding a format is
+/// one entry here, not an extension table in one module, a variant in a second and a
+/// `match` arm in a third.
+pub struct Decoder {
+    /// Lower-case extensions this one claims.
+    pub extensions: &'static [&'static str],
+    pub decode: fn(&Path) -> Result<DynamicImage, String>,
+    /// Whether the result still needs the file's EXIF rotation applied. A Photoshop
+    /// composite and an Illustrator page are already the right way up; a camera's
+    /// embedded preview is not.
+    pub honours_exif: bool,
+}
 
+/// Checked in order, before the `image` crate gets a look in. Order matters only where
+/// two rows could claim the same extension, and none do.
+static DECODERS: &[Decoder] = &[
+    Decoder {
+        extensions: &crate::formats::PSD,
+        decode: crate::formats::psd_composite,
+        honours_exif: false,
+    },
+    Decoder {
+        extensions: &crate::formats::ILLUSTRATOR,
+        decode: crate::formats::illustrator_first_page,
+        honours_exif: false,
+    },
+    Decoder {
+        extensions: &crate::formats::RAW,
+        decode: crate::formats::raw_embedded_preview,
+        honours_exif: true,
+    },
+    Decoder {
+        extensions: &crate::wic::WIC_FORMATS,
+        decode: crate::wic::decode,
+        honours_exif: true,
+    },
+];
+
+/// The extension, lower-cased once, so the tables below are not each re-lowering it.
+fn extension_of(path: &Path) -> Option<String> {
+    Some(path.extension()?.to_str()?.to_ascii_lowercase())
+}
+
+fn decoder_for(path: &Path) -> Option<&'static Decoder> {
+    let ext = extension_of(path)?;
+    DECODERS
+        .iter()
+        .find(|d| d.extensions.contains(&ext.as_str()))
+}
+
+/// Whether this file is worth offering at all: one of the decoders above claims it, or
+/// the `image` crate recognises the extension. Asking `image` beats keeping a list of
+/// its formats, which only drifts as the crate gains more.
 pub fn is_supported(path: &Path) -> bool {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some(ext) => {
-            let ext = ext.to_ascii_lowercase();
-            SUPPORTED.contains(&ext.as_str())
-                || crate::formats::family_of(path).is_some()
-                || crate::wic::handles(path)
-        }
-        None => false,
+    if path.extension().is_none() {
+        return false;
     }
+    decoder_for(path).is_some() || image::ImageFormat::from_path(path).is_ok()
 }
 
 pub struct Photo {
@@ -38,27 +87,43 @@ impl Photo {
     }
 }
 
-/// Every readable photo in the folder of `start`, sorted by name (case-insensitive).
-pub fn folder_list(start: &Path) -> Vec<PathBuf> {
-    let Some(dir) = start.parent() else {
-        return vec![start.to_path_buf()];
+/// Every readable photo in a folder, sorted by name, case ignored.
+///
+/// This is the one place that order is decided. The viewer walks this list with the
+/// arrow keys and the launcher lays the same list out as a grid; two copies of the rule
+/// would eventually disagree about what "next" means.
+pub fn photos_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
     };
-    let mut files: Vec<PathBuf> = match std::fs::read_dir(dir) {
-        Ok(entries) => entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && is_supported(p))
-            .collect(),
-        Err(_) => vec![start.to_path_buf()],
-    };
-    files.sort_by_key(|p| {
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        // `read_dir` already knows whether this is a file, so asking the filesystem
+        // again with `is_file()` would be one extra syscall per entry.
+        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .map(|e| e.path())
+        .filter(|p| is_supported(p))
+        .collect();
+    // Cached, so the lower-cased name is built once per file instead of once per
+    // comparison: a 5,000-photo folder is tens of thousands of comparisons.
+    files.sort_by_cached_key(|p| {
         p.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_lowercase()
     });
+    files
+}
+
+/// The photos beside `start`, for walking the folder a photo was opened from. The photo
+/// itself is the answer when its folder cannot be read or holds nothing else.
+pub fn folder_list(start: &Path) -> Vec<PathBuf> {
+    let files = match start.parent() {
+        Some(dir) => photos_in(dir),
+        None => Vec::new(),
+    };
     if files.is_empty() {
-        files.push(start.to_path_buf());
+        return vec![start.to_path_buf()];
     }
     files
 }
@@ -90,22 +155,28 @@ pub fn apply_orientation(img: DynamicImage, orientation: u32) -> DynamicImage {
     }
 }
 
+/// Read a file into a picture. This is the only place a `Photo` is built, and the only
+/// place EXIF rotation is applied, so a new decoder cannot forget either.
 pub fn load(path: &Path) -> Result<Photo, String> {
-    // Photoshop, Illustrator and camera raw each need their own way in; everything
-    // else is a photograph the `image` crate opens directly.
-    if let Some(family) = crate::formats::family_of(path) {
-        return crate::formats::load(path, family);
-    }
-    if crate::wic::handles(path) {
-        return crate::wic::load(path);
-    }
+    let (img, honours_exif) = match decoder_for(path) {
+        Some(decoder) => ((decoder.decode)(path)?, decoder.honours_exif),
+        None => (decode_with_image_crate(path)?, true),
+    };
+    let img = if honours_exif {
+        apply_orientation(img, exif_orientation(path))
+    } else {
+        img
+    };
+    Ok(Photo::from_dynamic(img))
+}
+
+/// The fallback: ordinary photographs, JPEG through TIFF.
+fn decode_with_image_crate(path: &Path) -> Result<DynamicImage, String> {
     let reader = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
-    let img = reader.decode().map_err(|e| e.to_string())?;
-    let img = apply_orientation(img, exif_orientation(path));
-    Ok(Photo::from_dynamic(img))
+    reader.decode().map_err(|e| e.to_string())
 }
 
 /// Downscale with a good filter. Very large reductions go through a cheap halving pass
