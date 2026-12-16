@@ -216,7 +216,10 @@ fn main() -> eframe::Result {
                 args,
                 settings,
                 really_fullscreen,
-                fullscreen && !really_fullscreen,
+                // Every way of opening a photo maximises the window except real full
+                // screen and the check harness; this has to match what was asked of the
+                // viewport above, or the frame rule below works off a wrong state.
+                !shooting && !starts_at_home && !really_fullscreen,
                 starts_at_home,
             )))
         }),
@@ -293,6 +296,8 @@ struct Viewer {
     /// Started maximised over the work area, the way the original opens. Tracked so
     /// that clicking beside the photo can put the window back.
     maximised: bool,
+    /// What the window's frame was last set to, so it is only changed when it differs.
+    decorated: bool,
     notice: Option<(String, f64)>,
     wheel_accum: f32,
     screenshot: Option<PathBuf>,
@@ -383,6 +388,7 @@ impl Viewer {
             show_settings: false,
             fullscreen,
             maximised,
+            decorated: starts_at_home,
             notice: None,
             wheel_accum: 0.0,
             screenshot: args.screenshot,
@@ -579,12 +585,38 @@ impl Viewer {
         self.maximised = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
     }
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         self.fullscreen = !self.fullscreen;
+        // Leaving full screen on purpose gives back an ordinary window rather than a
+        // frameless one floating in the middle of the desktop.
+        if !self.fullscreen {
+            self.maximised = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+
+    /// One rule for the window's frame, checked every frame instead of being set by
+    /// hand at each transition: **a photo covering the screen has no title bar; an
+    /// ordinary window has one.**
+    ///
+    /// It used to be sent from each place that changed the window, and
+    /// `toggle_fullscreen` was the one that forgot: after clicking the grey to get a
+    /// window back and then going full screen again, the title bar stayed on. Deciding
+    /// it from the state means no path can disagree.
+    fn apply_window_frame(&mut self, ctx: &egui::Context) {
+        let wanted = match self.screen {
+            Screen::Home => true,
+            // A check wants a picture of the viewer, not of a title bar.
+            Screen::Photo if self.screenshot.is_some() => false,
+            Screen::Photo => !(self.fullscreen || self.maximised),
+        };
+        if self.decorated != wanted {
+            self.decorated = wanted;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(wanted));
+        }
     }
 
     fn delete_current(&mut self, now: f64) {
@@ -836,6 +868,8 @@ impl eframe::App for Viewer {
         let ctx = ui.ctx().clone();
         self.frames += 1;
         self.pump_loader();
+
+        self.apply_window_frame(&ctx);
 
         let now = ctx.input(|i| i.time);
         let screen = ui.max_rect();
@@ -1347,7 +1381,8 @@ impl Viewer {
         self.reset_view();
         self.confirm_delete = false;
         self.screen = Screen::Photo;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+        // The frame itself is settled by `apply_window_frame`, from the state.
+        let _ = ctx;
     }
 
     /// What Esc does: shut the settings panel, else go back to the launcher this window
@@ -1380,7 +1415,7 @@ impl Viewer {
         self.fullscreen = false;
         self.maximised = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
     }
 
     #[allow(clippy::too_many_arguments)]
