@@ -13,7 +13,7 @@
   :root{
     --fondo:#0e0e11; --panel:#16161a; --borde:#26262c;
     --texto:#e8e8ec; --suave:#a8a8b4; --tenue:#8e8e9c;
-    --acento:#8b5cf6; --acento2:#c084fc;
+    --acento:#8b5cf6; --acento2:#c084fc; --boton:#6128d0;
   }
   *{box-sizing:border-box}
   html{scroll-behavior:smooth}
@@ -44,7 +44,7 @@
     border:1px solid transparent;transition:transform .15s ease, box-shadow .15s ease;
   }
   .btn:hover{text-decoration:none;transform:translateY(-1px)}
-  .btn-1{background:var(--acento);color:#fff;box-shadow:0 6px 18px rgba(0,0,0,.45)}
+  .btn-1{background:var(--boton);color:#fff;box-shadow:0 6px 18px rgba(0,0,0,.45)}
   .btn-1:hover{box-shadow:0 10px 24px rgba(0,0,0,.55)}
   .btn-2{background:#1d1d23;color:var(--texto);border-color:var(--borde)}
   .nota{margin-top:16px;color:var(--tenue);font-size:.84rem}
@@ -77,8 +77,8 @@
     border-radius:5px;padding:2px 7px;font-family:ui-monospace,Consolas,monospace;font-size:.84em;
   }
   .aviso{
-    background:#16161a;border:1px solid var(--borde);border-left:3px solid var(--acento);
-    border-radius:0 9px 9px 0;padding:17px 20px;color:var(--suave);font-size:.93rem;margin-top:22px;
+    background:#14141a;border:1px solid var(--borde);
+    border-radius:9px;padding:17px 20px;color:var(--suave);font-size:.93rem;margin-top:22px;
   }
   footer{padding:46px 0 60px;color:var(--tenue);font-size:.86rem;border-top:1px solid #1a1a1f}
 </style>
@@ -90,8 +90,8 @@
     <img class="icono" src="img/icono.png" alt="">
     <h1>Lumen&nbsp;Viewer</h1>
     <p class="lema">
-      Un visor de fotos para Windows que se abre y ya está.
-      Sin biblioteca que construir, sin cuenta, sin esperar.
+      Un visor de fotos para Windows. Haces doble clic en una foto y la ves,
+      sin que nada tenga que cargarse primero.
     </p>
     <div class="botones">
       <a class="btn btn-1" href="https://github.com/foxen2005/lumen-viewer/releases/latest">Descargar para Windows</a>
@@ -110,8 +110,8 @@
   <div class="envoltorio">
     <h2>Qué hace distinto</h2>
     <p class="intro">
-      Está hecho con una idea fija: un visor abre fotos. No organiza, no sincroniza, no indexa
-      el disco por detrás.
+      Está hecho con una idea fija: un visor abre fotos, y eso es todo lo que hace.
+      Lo demás lo hace el Explorador, que para eso está.
     </p>
     <div class="rejilla">
       <div class="tarjeta">
@@ -128,7 +128,7 @@
       </div>
       <div class="tarjeta">
         <h3>No deja rastro</h3>
-        <p>Sin base de datos ni índice. Un archivo de ajustes y una lista de carpetas, y nada más.</p>
+        <p>Guarda un archivo de ajustes y una lista de carpetas. Ni base de datos, ni índice, ni nada corriendo por detrás.</p>
       </div>
       <div class="tarjeta">
         <h3>Entrega a otro programa</h3>
@@ -168,9 +168,9 @@
   <div class="envoltorio">
     <h2>También tiene una pantalla de inicio</h2>
     <p class="intro">
-      Si lo abres sin ninguna foto, te encuentras un lanzador: las carpetas donde has estado,
-      las que fijaste y lo que haya en la que elijas. Un lanzador, no una biblioteca —
-      no indexa nada, lee el disco en el momento.
+      Si lo abres sin ninguna foto, te encuentras las carpetas donde has estado, las que
+      fijaste y lo que haya en la que elijas. Lee el disco en el momento de mostrarlo, así
+      que lo que ves es lo que hay, aunque lo hayas cambiado por fuera hace un segundo.
     </p>
     <div class="marco">
       <img src="img/inicio.jpg" alt="La pantalla de inicio con la rejilla de miniaturas de una carpeta">
