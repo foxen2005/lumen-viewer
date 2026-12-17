@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lumen Viewer — un visor de fotos que se abre y ya está</title>
+<meta name="description" content="Visor de fotos para Windows, escrito en Rust. Abre al instante, lee PSD, RAW, HEIC y Illustrator, y no te pide nada.">
+<link rel="icon" href="img/icono.png">
+<meta property="og:title" content="Lumen Viewer">
+<meta property="og:description" content="Un visor de fotos para Windows que se abre y ya está.">
+<meta property="og:image" content="img/visor.jpg">
+<style>
+  :root{
+    --fondo:#0e0e11; --panel:#16161a; --borde:#26262c;
+    --texto:#e8e8ec; --suave:#a8a8b4; --tenue:#8e8e9c;
+    --acento:#8b5cf6; --acento2:#c084fc;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0;background:var(--fondo);color:var(--texto);
+    font:16px/1.65 -apple-system,"Segoe UI",system-ui,sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  a{color:var(--acento2);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .envoltorio{max-width:1060px;margin:0 auto;padding:0 24px}
+
+  /* ---- portada ---- */
+  header{
+    position:relative;overflow:hidden;
+    padding:96px 0 64px;text-align:center;
+    background:
+      radial-gradient(900px 420px at 50% -8%, rgba(139,92,246,.26), transparent 70%),
+      radial-gradient(600px 300px at 85% 10%, rgba(192,132,252,.12), transparent 70%);
+  }
+  header img.icono{width:112px;height:112px;filter:drop-shadow(0 14px 34px rgba(0,0,0,.6))}
+  h1{margin:22px 0 10px;font-size:clamp(2.2rem,5.5vw,3.4rem);letter-spacing:-.025em;font-weight:700}
+  .lema{margin:0 auto;max-width:620px;color:var(--suave);font-size:clamp(1rem,2.4vw,1.2rem)}
+  .botones{margin-top:34px;display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+  .btn{
+    display:inline-flex;align-items:center;gap:9px;
+    padding:13px 24px;border-radius:10px;font-weight:600;font-size:.97rem;
+    border:1px solid transparent;transition:transform .15s ease, box-shadow .15s ease;
+  }
+  .btn:hover{text-decoration:none;transform:translateY(-1px)}
+  .btn-1{background:var(--acento);color:#fff;box-shadow:0 6px 18px rgba(0,0,0,.45)}
+  .btn-1:hover{box-shadow:0 10px 24px rgba(0,0,0,.55)}
+  .btn-2{background:#1d1d23;color:var(--texto);border-color:var(--borde)}
+  .nota{margin-top:16px;color:var(--tenue);font-size:.84rem}
+
+  /* ---- capturas ---- */
+  .marco{
+    margin:52px auto 0;max-width:1000px;border:1px solid var(--borde);
+    border-radius:12px;overflow:hidden;background:var(--panel);
+    box-shadow:0 30px 80px rgba(0,0,0,.6);
+  }
+  .marco img{display:block;width:100%}
+  .pie{padding:11px 16px;color:var(--tenue);font-size:.82rem;border-top:1px solid var(--borde)}
+
+  /* ---- secciones ---- */
+  section{padding:72px 0;border-top:1px solid #1a1a1f}
+  h2{font-size:1.55rem;letter-spacing:-.015em;margin:0 0 10px}
+  .intro{color:var(--suave);max-width:680px;margin:0 0 34px}
+  .rejilla{display:grid;gap:18px;grid-template-columns:repeat(auto-fit,minmax(262px,1fr))}
+  .tarjeta{background:var(--panel);border:1px solid var(--borde);border-radius:11px;padding:22px}
+  .tarjeta h3{margin:0 0 7px;font-size:1.02rem}
+  .tarjeta p{margin:0;color:var(--suave);font-size:.92rem}
+
+  table{width:100%;border-collapse:collapse;font-size:.93rem}
+  th,td{text-align:left;padding:11px 14px;border-bottom:1px solid #1e1e24}
+  th{color:var(--tenue);font-weight:600;font-size:.79rem;text-transform:uppercase;letter-spacing:.07em}
+  td code{color:var(--acento2)}
+  code{font-family:ui-monospace,Consolas,monospace;font-size:.88em}
+  kbd{
+    background:#1e1e25;border:1px solid #30303a;border-bottom-width:2px;
+    border-radius:5px;padding:2px 7px;font-family:ui-monospace,Consolas,monospace;font-size:.84em;
+  }
+  .aviso{
+    background:#16161a;border:1px solid var(--borde);border-left:3px solid var(--acento);
+    border-radius:0 9px 9px 0;padding:17px 20px;color:var(--suave);font-size:.93rem;margin-top:22px;
+  }
+  footer{padding:46px 0 60px;color:var(--tenue);font-size:.86rem;border-top:1px solid #1a1a1f}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="envoltorio">
+    <img class="icono" src="img/icono.png" alt="">
+    <h1>Lumen&nbsp;Viewer</h1>
+    <p class="lema">
+      Un visor de fotos para Windows que se abre y ya está.
+      Sin biblioteca que construir, sin cuenta, sin esperar.
+    </p>
+    <div class="botones">
+      <a class="btn btn-1" href="https://github.com/foxen2005/lumen-viewer/releases/latest">Descargar para Windows</a>
+      <a class="btn btn-2" href="https://github.com/foxen2005/lumen-viewer">Ver el código</a>
+    </div>
+    <p class="nota">Gratis y de código abierto · Windows 10 y 11 · no pide permisos de administrador</p>
+
+    <div class="marco">
+      <img src="img/visor.jpg" alt="El visor con una foto abierta, la tira de miniaturas y la barra de controles">
+      <div class="pie">La foto sobre el escritorio, la carpeta en una tira, y los controles que se apartan solos.</div>
+    </div>
+  </div>
+</header>
+
+<section>
+  <div class="envoltorio">
+    <h2>Qué hace distinto</h2>
+    <p class="intro">
+      Está hecho con una idea fija: un visor abre fotos. No organiza, no sincroniza, no indexa
+      el disco por detrás.
+    </p>
+    <div class="rejilla">
+      <div class="tarjeta">
+        <h3>Abre al instante</h3>
+        <p>Nada que cargar antes de ver la foto. La siguiente y la anterior se preparan solas, así que pasar de una a otra es inmediato.</p>
+      </div>
+      <div class="tarjeta">
+        <h3>Se aparta</h3>
+        <p>La foto sobre un velo oscuro translúcido, y los controles escondidos hasta que acercas el ratón.</p>
+      </div>
+      <div class="tarjeta">
+        <h3>Abre lo que los demás no</h3>
+        <p>Photoshop, Illustrator, RAW de cámara y HEIC del móvil, además de las fotos de siempre.</p>
+      </div>
+      <div class="tarjeta">
+        <h3>No deja rastro</h3>
+        <p>Sin base de datos ni índice. Un archivo de ajustes y una lista de carpetas, y nada más.</p>
+      </div>
+      <div class="tarjeta">
+        <h3>Entrega a otro programa</h3>
+        <p>«Abrir con» te ofrece lo que <em>tu</em> equipo tiene instalado, leído de Windows en el momento.</p>
+      </div>
+      <div class="tarjeta">
+        <h3>Sin administrador</h3>
+        <p>Se instala en tu carpeta y escribe solo en tu parte del registro. Nada que aprobar.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="envoltorio">
+    <h2>Formatos</h2>
+    <p class="intro">Lo que puede abrir, y lo que conviene saber de antemano.</p>
+    <table>
+      <tr><th>Familia</th><th>Extensiones</th><th>Cómo</th></tr>
+      <tr><td>Fotos</td><td><code>jpg png gif bmp webp tif</code></td><td>Nativo, respetando la orientación EXIF</td></tr>
+      <tr><td>Photoshop</td><td><code>psd psb</code></td><td>La composición aplanada, de solo lectura</td></tr>
+      <tr><td>Illustrator</td><td><code>ai</code></td><td>La primera página, vía pdfium</td></tr>
+      <tr><td>RAW</td><td><code>cr2 cr3 nef arw raf orf dng…</code></td><td>La vista previa que escribió la cámara</td></tr>
+      <tr><td>Móvil</td><td><code>heic heif avif</code></td><td>Vía WIC, el decodificador de Windows</td></tr>
+    </table>
+    <div class="aviso">
+      <strong>Dos límites, dichos de frente.</strong>
+      Un PSD en <strong>CMYK</strong> —casi todo lo de imprenta— no se puede leer a tamaño completo:
+      se muestra la vista previa en RGB que Photoshop incrusta, que es pequeña. Y un <code>.ai</code>
+      solo se ve si Illustrator lo guardó con «Crear archivo PDF compatible», porque por dentro
+      es un PDF.
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="envoltorio">
+    <h2>También tiene una pantalla de inicio</h2>
+    <p class="intro">
+      Si lo abres sin ninguna foto, te encuentras un lanzador: las carpetas donde has estado,
+      las que fijaste y lo que haya en la que elijas. Un lanzador, no una biblioteca —
+      no indexa nada, lee el disco en el momento.
+    </p>
+    <div class="marco">
+      <img src="img/inicio.jpg" alt="La pantalla de inicio con la rejilla de miniaturas de una carpeta">
+      <div class="pie">Carpetas recientes y fijadas a la izquierda; la carpeta abierta, a la derecha.</div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="envoltorio">
+    <h2>Teclas</h2>
+    <table>
+      <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>Foto anterior y siguiente</td></tr>
+      <tr><td><kbd>↑</kbd> <kbd>↓</kbd> &nbsp; <kbd>+</kbd> <kbd>−</kbd></td><td>Acercar y alejar</td></tr>
+      <tr><td><kbd>Rueda</kbd></td><td>Zoom, o pasar de foto. <kbd>Ctrl</kbd> hace lo contrario</td></tr>
+      <tr><td><kbd>Doble clic</kbd></td><td>Tamaño real o ajustar a la ventana</td></tr>
+      <tr><td><kbd>Enter</kbd> <kbd>F11</kbd></td><td>Pantalla completa</td></tr>
+      <tr><td><kbd>Supr</kbd></td><td>A la papelera, preguntando antes</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>V</kbd></td><td>Ver lo que haya en el portapapeles</td></tr>
+      <tr><td><kbd>Esc</kbd></td><td>Cerrar, o volver al inicio si vienes de ahí</td></tr>
+    </table>
+  </div>
+</section>
+
+<section>
+  <div class="envoltorio">
+    <h2>De dónde sale</h2>
+    <p class="intro">
+      Es una reimplementación limpia del viejo <strong>Picasa Photo Viewer</strong>, que Google
+      dejó atrás en 2016 y que mucha gente sigue echando de menos. No lleva una línea de su
+      código, ni sus iconos, ni su nombre.
+    </p>
+    <p class="intro">
+      Lo que sí se copió es su <em>tacto</em>, y se copió midiéndolo: la opacidad del velo
+      oscuro salió de restar dos capturas del mismo escritorio, con el visor abierto y sin él.
+      Da negro puro al 50&nbsp;%. El resto de las medidas están anotadas con la dirección exacta
+      de dónde salió cada número.
+    </p>
+    <p><a href="https://github.com/foxen2005/lumen-viewer/blob/master/MECHANICS.md">Cómo se midió, número por número →</a></p>
+  </div>
+</section>
+
+<footer>
+  <div class="envoltorio">
+    <p>
+      Licencia MIT · hecho con <a href="https://www.rust-lang.org/">Rust</a> y
+      <a href="https://github.com/emilk/egui">egui</a> · iconos de
+      <a href="https://lucide.dev">Lucide</a> (ISC)
+    </p>
+    <p>Lumen Viewer no está relacionado con Google ni con Picasa.</p>
+  </div>
+</footer>
+
+</body>
+</html>
