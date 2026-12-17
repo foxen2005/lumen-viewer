@@ -88,6 +88,9 @@ struct Args {
 enum Immediate {
     RegisterShell,
     UnregisterShell,
+    /// Everything an installer sets up: the folder menu and the file associations.
+    Register,
+    Unregister,
 }
 
 fn parse_args() -> Args {
@@ -105,6 +108,8 @@ fn parse_args() -> Args {
             "--windowed" => args.fullscreen = Some(false),
             "--register-shell" => args.immediate = Some(Immediate::RegisterShell),
             "--unregister-shell" => args.immediate = Some(Immediate::UnregisterShell),
+            "--register" => args.immediate = Some(Immediate::Register),
+            "--unregister" => args.immediate = Some(Immediate::Unregister),
             "--help" | "-h" => {
                 println!(
                     "{APP_NAME}\n\n  \
@@ -113,7 +118,9 @@ fn parse_args() -> Args {
                      lumen_viewer                    abre el inicio\n  \
                      lumen_viewer --fullscreen       fuerza pantalla completa\n  \
                      lumen_viewer --windowed         fuerza ventana\n  \
-                     lumen_viewer --register-shell   añade «Abrir en Lumen Viewer» a las carpetas\n  \
+                     lumen_viewer --register         asocia los archivos y añade el menú de carpetas\n  \
+                     lumen_viewer --unregister       deshace lo anterior\n  \
+                     lumen_viewer --register-shell   solo «Abrir en Lumen Viewer» en las carpetas\n  \
                      lumen_viewer --unregister-shell lo quita\n  \
                      lumen_viewer --screenshot <png> dibuja unos cuadros, guarda una imagen y sale\n"
                 );
@@ -135,6 +142,14 @@ fn main() -> eframe::Result {
         let outcome = match job {
             Immediate::RegisterShell => shell::register(),
             Immediate::UnregisterShell => shell::unregister(),
+            // The installer's pair. Undoing carries on past a part that is already gone,
+            // so an uninstall never stops half-done.
+            Immediate::Register => shell::register().and_then(|()| shell::register_app()),
+            Immediate::Unregister => {
+                let folder = shell::unregister();
+                let files = shell::unregister_app();
+                folder.and(files)
+            }
         };
         return match outcome {
             Ok(()) => Ok(()),
@@ -1644,10 +1659,10 @@ impl Viewer {
                         texture.id(),
                         Rect::from_center_size(slot.center(), Vec2::splat(21.0)),
                         Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                        Color32::from_white_alpha((255.0 * fade) as u8),
+                        ink,
                     );
                 }
-                // No picture for this one — the cross, and the separators above.
+                // No picture for this one: the separators, and anything added later.
                 None => draw_icon(&painter, action, slot, ink),
             }
             if response.as_ref().is_some_and(|r| r.hovered()) && fade > 0.9 {
@@ -1855,7 +1870,7 @@ impl Viewer {
 
     fn draw_settings(&mut self, ui: &mut egui::Ui, screen: Rect) {
         let painter = ui.painter().clone();
-        let panel = Rect::from_center_size(screen.center(), Vec2::new(500.0, 274.0));
+        let panel = Rect::from_center_size(screen.center(), Vec2::new(500.0, 250.0));
         painter.rect_filled(panel, 10.0, Color32::from_rgb(26, 26, 28));
         painter.rect_stroke(
             panel,
@@ -1944,18 +1959,8 @@ impl Viewer {
             y += 38.0;
         }
 
-        // Credit for the bar's pictures. The free plan they come under asks for it in
-        // the application itself, so it lives here rather than in a file nobody opens.
-        painter.text(
-            panel.center_bottom() + Vec2::new(0.0, -14.0),
-            Align2::CENTER_BOTTOM,
-            icons::ATTRIBUTION,
-            FontId::proportional(11.0),
-            Color32::from_white_alpha(105),
-        );
-
         let close = Rect::from_center_size(
-            panel.center_bottom() + Vec2::new(0.0, -44.0),
+            panel.center_bottom() + Vec2::new(0.0, -26.0),
             Vec2::new(130.0, 30.0),
         );
         let response = ui.interact(close, egui::Id::unique("lumen-set-close"), Sense::click());

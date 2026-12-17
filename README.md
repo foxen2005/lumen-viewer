@@ -154,21 +154,19 @@ aplicación con un *sparse package* y un manejador COM `IExplorerCommand`; no es
 
 ## Iconos
 
-Los de la barra son de [Lordicon](https://lordicon.com), familia `wired`, estilo `flat`,
-de la parte gratuita del catálogo. Están rasterizados a 72 px (el triple del tamaño al
-que se dibujan) y empotrados en el ejecutable: los enlaces que entrega su API caducan en
-minutos y sus propias normas piden alojarlos uno mismo. Qué icono es cada cual está en
+Los de la barra son de [Lucide](https://lucide.dev), bajo licencia **ISC**: se pueden usar,
+modificar y redistribuir acompañando su aviso, que está en `licenses/lucide-ISC.txt`. Esa
+fue la razón de elegirlos — en un programa pensado para descargarse y tocarse, un set con
+condiciones más estrictas habría seguido al binario a todas partes.
+
+Son dibujos de línea de un solo color, rasterizados en blanco a 72 px (el triple del
+tamaño al que se dibujan, para pantallas densas) y **teñidos al pintarlos**. Por eso
+coinciden exactamente con el color del texto de la barra y se desvanecen con ella: una
+sola imagen sirve para todos los tonos que necesita. Qué icono es cada cual está en
 `assets/icons/ORIGEN.json`.
 
-Dos cosas que su catálogo no tiene y que conviene saber si alguien los cambia: **no hay
-una X de cerrar** ni nada para **pantalla completa** (ese es una flecha saliendo de un
-cuadro, lo más cercano que existe). La X se sigue dibujando a mano en `draw_icon`, que es
-también el recurso cuando falta cualquier otro.
-
-Su plan gratuito exige **atribución dentro de la aplicación**: está en el panel de
-ajustes. Si se añaden o cambian iconos hay que reportarlos a `POST /v1/download/track`.
-**El token de la API no está en el repositorio y no debe estarlo** — es de quien compila,
-no de la compilación.
+`draw_icon`, en `main.rs`, sigue siendo el recurso para cualquier botón sin imagen y dibuja
+los separadores, que no son iconos.
 
 El icono de la aplicación va en dos sitios distintos: dentro del ejecutable, puesto por
 `build.rs` al compilar (lo que ve el Explorador), y en la ventana en marcha, puesto por

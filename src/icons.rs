@@ -1,28 +1,22 @@
 //! The pictures on the action bar.
 //!
-//! These are Lordicon icons, family `wired`, style `flat`, from the free part of the
-//! catalogue. They are baked into the executable rather than fetched: the links the API
-//! hands out expire within minutes, and its guidelines say as much — host them yourself.
-//! Which icon is which is written down in `assets/icons/ORIGEN.json`.
+//! These are [Lucide](https://lucide.dev) icons, under the ISC licence: free to use, to
+//! change and to pass on, with only the notice in `licenses/lucide-ISC.txt` to carry.
+//! That matters for a program meant to be downloaded and modified — an icon set with
+//! stricter terms would have followed the binary around. Which icon is which is written
+//! down in `assets/icons/ORIGEN.json`.
 //!
-//! They were rasterised to 72 px, three times the size they are drawn at, so they stay
-//! sharp on a dense screen. Lordicon's own files are Lottie animations; nothing animates
-//! here, these are stills.
+//! They are line drawings in one colour, rasterised white at 72 px — three times the
+//! size they are drawn at, so they stay sharp on a dense screen — and tinted when drawn.
+//! That is why the bar's pictures match its text exactly, and why they fade with it:
+//! one picture serves every shade it needs to be.
 //!
-//! Two things the catalogue does not have: a cross for "close" and anything for "full
-//! screen" (that one is an arrow leaving a box, the nearest thing there is). The cross is
-//! still drawn by hand in `draw_icon`, which is also the fallback for anything missing.
-//!
-//! Using them carries conditions, which `ATTRIBUTION` and the settings panel honour:
-//! credit Lordicon in the application, and report each icon in use to the API. The API
-//! token is not here and must never be: it belongs to whoever builds, not to the build.
+//! `draw_icon` stays as the fallback for a button with no picture, and draws the
+//! separators, which are not icons at all.
 
 use crate::Action;
 use eframe::egui;
 use std::collections::HashMap;
-
-/// Shown in the settings panel. Required by the free plan's terms.
-pub const ATTRIBUTION: &str = "Iconos de Lordicon — lordicon.com";
 
 /// Each picture, next to the button it belongs to.
 const SHEET: &[(Action, &[u8])] = &[
@@ -61,6 +55,7 @@ const SHEET: &[(Action, &[u8])] = &[
         Action::Fullscreen,
         include_bytes!("../assets/icons/fullscreen.png"),
     ),
+    (Action::Close, include_bytes!("../assets/icons/close.png")),
 ];
 
 /// The pictures, decoded once and kept as textures.

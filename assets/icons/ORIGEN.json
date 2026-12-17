@@ -1,46 +1,50 @@
 [
  {
   "slot": "prev",
-  "name": "arrows-left"
+  "icon": "chevron-left"
  },
  {
   "slot": "next",
-  "name": "arrows-right"
+  "icon": "chevron-right"
  },
  {
   "slot": "zoom_out",
-  "name": "minus-circle"
+  "icon": "zoom-out"
  },
  {
   "slot": "zoom_in",
-  "name": "plus-circle"
+  "icon": "zoom-in"
  },
  {
   "slot": "actual",
-  "name": "arrow-horizontal-outward"
+  "icon": "ratio"
  },
  {
   "slot": "rot_ccw",
-  "name": "arrow-u-turn-left-down"
+  "icon": "rotate-ccw"
  },
  {
   "slot": "rot_cw",
-  "name": "arrow-u-turn-right-down"
+  "icon": "rotate-cw"
  },
  {
   "slot": "delete",
-  "name": "trash-bin"
+  "icon": "trash-2"
  },
  {
   "slot": "open_with",
-  "name": "share-square-arrow"
+  "icon": "external-link"
  },
  {
   "slot": "settings",
-  "name": "wrench"
+  "icon": "settings"
  },
  {
   "slot": "fullscreen",
-  "name": "arrow-out-square"
+  "icon": "maximize"
+ },
+ {
+  "slot": "close",
+  "icon": "x"
  }
 ]
